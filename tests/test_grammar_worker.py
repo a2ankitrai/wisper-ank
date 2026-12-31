@@ -98,6 +98,7 @@ class TestGramformerUsesTheWorker:
 class TestConversion:
     def test_converts_once(self, tmp_path):
         target = tmp_path / "models" / "gramformer-int8"
+        (target.parent / "converting-old").mkdir(parents=True)  # quit half-way
 
         def convert(command, **_):
             out = command[command.index("--output_dir") + 1]

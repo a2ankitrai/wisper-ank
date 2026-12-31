@@ -13,7 +13,8 @@ class TimestampedStream:
     def __init__(self, stream):
         self._stream = stream
         self._at_line_start = True
-        self._lock = threading.Lock()
+        # Reentrant: a signal handler may print while this thread is printing.
+        self._lock = threading.RLock()
 
     def write(self, text: str) -> int:
         with self._lock:

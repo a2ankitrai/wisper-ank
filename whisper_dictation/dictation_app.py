@@ -100,7 +100,7 @@ class DictationApp:
     #: dictation, which looks like the app has stopped working.
     MAX_TOGGLE_SECONDS = 10 * 60
 
-    #: If a recording has only zeros after this long, reopen the microphone.
+    #: After this many seconds of nothing but zeros, reopen the microphone.
     SILENT_MICROPHONE_SECONDS = 1.5
 
     #: After this long without dictating, the models are freed (they hold
@@ -442,12 +442,16 @@ class DictationApp:
         self.commands.put("stop")
 
     def _check_microphone(self):
-        """Once per recording, make sure that the microphone delivers sound."""
+        """Reopen a microphone that delivers only silence, once per recording.
+
+        Counts the audio received, not the time passed: some microphones just
+        need a while to open.
+        """
         with self.lock:
             if (
                 self.is_recording
                 and not self._microphone_checked
-                and time.monotonic() - self.recording_started_at > self.SILENT_MICROPHONE_SECONDS
+                and self.recorder.silent_seconds > self.SILENT_MICROPHONE_SECONDS
             ):
                 self._microphone_checked = True
                 self.commands.put("check_microphone")
@@ -916,11 +920,11 @@ class DictationApp:
         """
         if signum == signal.SIGHUP:
             return
-        print(f"\n👋 Received signal {signum}, shutting down...")
         self.running = False
         # If the main thread is wedged in a blocking OS call, a graceful exit
         # can never happen; force one shortly after.
         threading.Timer(3.0, self._force_exit).start()
+        print(f"\n👋 Received signal {signum}, shutting down...")
 
     @staticmethod
     def _force_exit():

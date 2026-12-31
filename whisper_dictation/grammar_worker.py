@@ -29,6 +29,8 @@ def ensure_model() -> Path:
         return MODEL_DIR
     print("⏳ Preparing the grammar model (first time only)...")
     MODEL_DIR.parent.mkdir(parents=True, exist_ok=True)
+    for leftover in MODEL_DIR.parent.glob("converting-*"):  # we quit while converting
+        shutil.rmtree(leftover, ignore_errors=True)
     # Convert next to the final place, then rename: never leaves half a model.
     temp = Path(tempfile.mkdtemp(prefix="converting-", dir=MODEL_DIR.parent))
     try:

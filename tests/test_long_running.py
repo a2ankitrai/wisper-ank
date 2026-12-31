@@ -363,6 +363,27 @@ class TestSilentMicrophone:
         assert recorder.stream is self.streams[0]
 
     @patch("whisper_dictation.audio_recorder.sd")
+    def test_silence_is_measured_in_audio_received(self, sd):
+        recorder = self._recorder(sd)
+        assert recorder.silent_seconds == 0
+        for _ in range(50):
+            self._deliver(recorder, 0.0)
+        assert recorder.silent_seconds == pytest.approx(1.6)
+        self._deliver(recorder, 0.01)
+        assert recorder.silent_seconds == 0
+
+    @patch("whisper_dictation.audio_recorder.sd")
+    def test_a_replaced_stream_can_no_longer_record(self, sd):
+        recorder = self._recorder(sd)
+        recorder.reopen_if_silent()
+        old, new = [c.kwargs["callback"] for c in sd.InputStream.call_args_list]
+        block = np.ones((512, 1), dtype=np.float32)
+        old(block, 512, None, None)
+        assert recorder.audio_chunks == []
+        new(block, 512, None, None)
+        assert len(recorder.audio_chunks) == 1
+
+    @patch("whisper_dictation.audio_recorder.sd")
     def test_does_nothing_once_the_recording_has_stopped(self, sd):
         recorder = self._recorder(sd)
         recorder.stop()
@@ -374,8 +395,11 @@ class TestSilentMicrophone:
         app = make_app()
         with app.lock:
             app._start_recording()
-        app._check_microphone()  # too early
-        app.recording_started_at -= 2
+        app.recorder.silent_seconds = 0.0  # e.g. still opening
+        app.recording_started_at -= 60
+        app._check_microphone()
+        assert list(app.commands.queue) == ["start"]
+        app.recorder.silent_seconds = 2.0
         app._check_microphone()
         app._check_microphone()
         assert list(app.commands.queue) == ["start", "check_microphone"]
