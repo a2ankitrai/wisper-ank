@@ -43,6 +43,18 @@ MODIFIER_SYMBOLS = {"ctrl": "⌃", "alt": "⌥", "shift": "⇧", "cmd": "⌘"}
 #: Set WISPERANK_LOG_TEXT=1 to write transcribed text to the log (debugging).
 LOG_TEXT = os.environ.get("WISPERANK_LOG_TEXT") == "1"
 
+#: Secure Input shorter than this isn't reported: password fields and terminals
+#: switch it on for a moment, dozens of times a day.
+SECURE_INPUT_SECONDS = 3
+
+#: Seconds between permission checks: often while the user is setting them up.
+PERMISSION_CHECK_SECONDS = 30
+PERMISSION_CHECK_SECONDS_MISSING = 2
+
+#: The main thread should run poll_health() twice a second. Silence for this
+#: long means that it hangs.
+HANG_SECONDS = 20
+
 #: How long a transient message ("No speech detected") stays in the menu.
 NOTICE_SECONDS = 10
 
@@ -174,11 +186,14 @@ class DictationApp:
         self.notice: tuple[str, float] | None = None  # (message, shown at)
         self.permissions: dict[str, bool | None] = {}
         self._permissions_checked_at = 0.0
+        self._permission_check: threading.Thread | None = None
+        self._polled_at: float | None = None  # last poll_health(), see _check_for_hang
 
         # Name of the process holding macOS Secure Event Input while it blocks
         # the hotkey, else None (see _check_secure_input).
         self.secure_input_holder: str | None = None
         self._secure_input_on = False
+        self._secure_input_since: float | None = None
         self._holder_lookup: threading.Thread | None = None
 
         self.listener = None
@@ -318,6 +333,7 @@ class DictationApp:
         slow work and used to silently kill the hotkey until a restart.
         """
         while self.running:
+            self._check_for_hang()
             try:
                 command = self.commands.get(timeout=0.2)
             except queue.Empty:
@@ -345,6 +361,26 @@ class DictationApp:
             finally:
                 self.command_started_at = None
                 self.commands.task_done()
+
+    def _check_for_hang(self):
+        """Log what every thread is doing if the main thread stops responding.
+
+        A hung main thread freezes the menu and delays the Mac's sleep, and
+        used to leave no trace in the log.
+        """
+        polled_at = self._polled_at
+        if polled_at is None or time.monotonic() - polled_at < HANG_SECONDS:
+            return
+        self._polled_at = None  # report once; the next poll re-arms this
+        print(
+            f"⚠️  The app's main thread hasn't responded for {HANG_SECONDS}s "
+            "(harmless if a menu or message was open). What it is doing:",
+            file=sys.stderr,
+        )
+        try:
+            faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+        except Exception as e:  # e.g. stderr isn't a real file
+            print(f"⚠️  No details available: {e}", file=sys.stderr)
 
     def _spawn_processing(self, audio, type_result: bool = True):
         """Queue a finished recording for the (single) processing thread."""
@@ -555,7 +591,7 @@ class DictationApp:
                 self._stop_recording()
 
     def _check_secure_input(self):
-        """Report Secure Event Input turning on or off.
+        """Report Secure Event Input staying on, and turning off again.
 
         While any process holds it, event taps get no key events, so the
         hotkey dies silently (Option+D types '∂') without the tap looking
@@ -563,6 +599,13 @@ class DictationApp:
         the holder lookup spawns subprocesses, so it only runs on a change.
         """
         enabled = secure_input_enabled()
+        now = time.monotonic()
+        if not enabled:
+            self._secure_input_since = None
+        elif self._secure_input_since is None:
+            self._secure_input_since = now
+        if enabled and now - self._secure_input_since < SECURE_INPUT_SECONDS:
+            return
         if enabled == self._secure_input_on:
             return
         self._secure_input_on = enabled
@@ -772,16 +815,34 @@ class DictationApp:
         self.notice = (message, time.monotonic())
 
     def _check_permissions(self, force: bool = False) -> None:
-        """Refresh self.permissions (at most every 2s unless forced).
+        """Refresh self.permissions every so often, or right now if forced.
+
+        Asks macOS on a separate thread: it takes 25-90 ms, and could hang the
+        menu if macOS is slow to answer.
 
         A keyboard tap created before Input Monitoring and Accessibility were
         both granted never receives events, so when either gets granted the
         listener is restarted.
         """
         now = time.monotonic()
-        if not force and now - self._permissions_checked_at < 2:
+        if force:
+            self._permissions_checked_at = now
+            self._refresh_permissions()
+            return
+        interval = (
+            PERMISSION_CHECK_SECONDS_MISSING
+            if self.missing_permissions()
+            else PERMISSION_CHECK_SECONDS
+        )
+        if now - self._permissions_checked_at < interval:
+            return
+        if self._permission_check is not None and self._permission_check.is_alive():
             return
         self._permissions_checked_at = now
+        self._permission_check = threading.Thread(target=self._refresh_permissions, daemon=True)
+        self._permission_check.start()
+
+    def _refresh_permissions(self) -> None:
         before = dict(self.permissions)
         self.permissions = permissions.check_all()
         newly_granted = [
@@ -955,6 +1016,7 @@ class DictationApp:
         rumps.Timer — exactly one of those two drives it in a given run,
         they are mutually exclusive main-thread owners.
         """
+        self._polled_at = time.monotonic()
         self._check_recording_length()
         self._release_idle_models()
 

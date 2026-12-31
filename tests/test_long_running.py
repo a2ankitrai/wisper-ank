@@ -253,3 +253,79 @@ class TestIdleModelRelease:
         transcriber = Transcriber("base", load=False)
         with transcriber._load_lock:
             transcriber.unload()
+
+
+class TestPermissionChecks:
+    """They ran on the main thread every 2 seconds, all day."""
+
+    def _app(self, permissions):
+        app = make_app()
+        app.permissions = permissions
+        app.listener = MagicMock()
+        return app
+
+    @pytest.mark.parametrize("granted, seconds, checks", [
+        (True, 10, False), (True, 31, True), (False, 1, False), (False, 3, True),
+    ])
+    def test_how_often(self, granted, seconds, checks):
+        app = self._app(dict.fromkeys(("microphone", "input_monitoring", "accessibility"), granted))
+        app._permissions_checked_at = time.monotonic() - seconds
+        with patch.object(app, "_refresh_permissions") as refresh:
+            app._check_permissions()
+            if app._permission_check:
+                app._permission_check.join(2)
+        assert refresh.called is checks
+
+    def test_a_slow_answer_does_not_block_or_pile_up(self):
+        import threading
+
+        app = self._app({})
+        answer = threading.Event()
+        with patch.object(app, "_refresh_permissions", side_effect=lambda: answer.wait(5)) as refresh:
+            started = time.monotonic()
+            for _ in range(3):
+                app._permissions_checked_at = 0
+                app._check_permissions()
+            assert time.monotonic() - started < 1
+            answer.set()
+            app._permission_check.join(2)
+        assert refresh.call_count == 1
+
+
+class TestHangReport:
+    def test_reports_once_with_what_each_thread_does(self):
+        app = make_app()
+        with patch("whisper_dictation.dictation_app.faulthandler") as faulthandler:
+            app._check_for_hang()  # not polling yet (starting up)
+            app._polled_at = time.monotonic() - 5
+            app._check_for_hang()
+            faulthandler.dump_traceback.assert_not_called()
+            app._polled_at = time.monotonic() - 60
+            app._check_for_hang()
+            app._check_for_hang()
+        faulthandler.dump_traceback.assert_called_once()
+
+
+class TestLogTimestamps:
+    def test_each_line_gets_one(self):
+        import io
+        import re
+
+        from whisper_dictation.log_format import TimestampedStream
+
+        out = io.StringIO()
+        stream = TimestampedStream(out)
+        print("one\n\ntwo", file=stream)
+        print("a", "b", file=stream)  # print() writes this in pieces
+        stamp = r"\d\d-\d\d \d\d:\d\d:\d\d "
+        assert re.fullmatch(f"{stamp}one\n\n{stamp}two\n{stamp}a b\n", out.getvalue())
+
+    def test_terminal_output_stays_plain(self, monkeypatch):
+        from whisper_dictation import log_format
+
+        terminal = MagicMock()
+        terminal.isatty.return_value = True
+        monkeypatch.setattr(sys, "stdout", terminal)
+        monkeypatch.setattr(sys, "stderr", terminal)
+        log_format.install()
+        assert sys.stdout is terminal

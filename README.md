@@ -477,6 +477,7 @@ whisper_dictation/
 ├── grammar_worker.py      runs the compressed Gramformer model in a helper process
 ├── translator.py          Argos Translate
 ├── text_typer.py          types text via CGEvents
+├── log_format.py          timestamps in the log
 └── app_identity.py        Dock name, icon and menu
 assets/                    images used in this README
 tests/                     pytest suite
