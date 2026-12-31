@@ -149,7 +149,7 @@ class TestTextTyperTypeText:
         mock_post,
         mock_sleep,
     ):
-        """Should type each character in sequence."""
+        """Short text goes out as one key press."""
         from whisper_dictation.text_typer import TextTyper
 
         mock_event = MagicMock()
@@ -158,10 +158,8 @@ class TestTextTyperTypeText:
         typer = TextTyper()
         typer.type_text("abc")
 
-        # 3 chars × 2 events (down + up) = 6
-        assert mock_create_event.call_count == 6
-        # Should have delays between characters
-        assert mock_sleep.call_count == 3
+        assert mock_create_event.call_count == 2  # down + up
+        assert mock_sleep.call_count == 1
 
     @patch("whisper_dictation.text_typer.time.sleep")
     @patch("whisper_dictation.text_typer.CGEventPost")
@@ -185,8 +183,8 @@ class TestTextTyperTypeText:
         typer = TextTyper()
         typer.type_text("日本語")
 
-        # 3 unicode chars
-        assert mock_create_event.call_count == 6
+        assert mock_create_event.call_count == 2
+        mock_set_unicode.assert_called_with(mock_event, 3, "日本語")
 
     @patch("whisper_dictation.text_typer.time.sleep")
     @patch("whisper_dictation.text_typer.CGEventPost")
@@ -210,9 +208,8 @@ class TestTextTyperTypeText:
         typer = TextTyper()
         typer.type_text("Hello, world! How's it going?")
 
-        # Should handle spaces, commas, exclamation, apostrophe, question mark
-        expected_char_count = len("Hello, world! How's it going?")
-        assert mock_create_event.call_count == expected_char_count * 2
+        typed = "".join(c.args[2] for c in mock_set_unicode.call_args_list[::2])
+        assert typed == "Hello, world! How's it going?"
 
     @patch("whisper_dictation.text_typer.time.sleep")
     @patch("whisper_dictation.text_typer.CGEventPost")
@@ -236,15 +233,15 @@ class TestTextTyperTypeText:
         typer = TextTyper()
         typer.type_text("line1\nline2")
 
-        # 11 chars including newline
-        assert mock_create_event.call_count == 22
+        typed = [c.args[2] for c in mock_set_unicode.call_args_list[::2]]
+        assert typed == ["line1", "\n", "line2"]
 
     @patch("whisper_dictation.text_typer.time.sleep")
     @patch("whisper_dictation.text_typer.CGEventPost")
     @patch("whisper_dictation.text_typer.CGEventKeyboardSetUnicodeString")
     @patch("whisper_dictation.text_typer.CGEventCreateKeyboardEvent")
     @patch("whisper_dictation.text_typer.CGEventSourceCreate")
-    def test_type_text_delay_between_chars(
+    def test_type_text_delay_between_chunks(
         self,
         mock_source,
         mock_create_event,
@@ -252,11 +249,11 @@ class TestTextTyperTypeText:
         mock_post,
         mock_sleep,
     ):
-        """Should add delay between characters."""
+        """Should add a delay after each key press."""
         from whisper_dictation.text_typer import TextTyper
 
         typer = TextTyper()
-        typer.type_text("ab")
+        typer.type_text("x" * 40)
 
         # Check sleep was called with expected delay
         assert mock_sleep.call_count == 2
@@ -355,7 +352,7 @@ class TestTextTyperTypeChar:
         mock_create_event.side_effect = [mock_down, mock_up]
 
         typer = TextTyper()
-        typer._type_char("x")
+        typer._type_chunk("x")
 
         # Check events created with correct key down/up flags
         calls = mock_create_event.call_args_list
@@ -382,7 +379,7 @@ class TestTextTyperTypeChar:
         mock_create_event.side_effect = [mock_down, mock_up]
 
         typer = TextTyper()
-        typer._type_char("é")
+        typer._type_chunk("é")
 
         # Unicode should be set on both events
         assert mock_set_unicode.call_count == 2
@@ -408,7 +405,7 @@ class TestTextTyperTypeChar:
         mock_create_event.side_effect = [mock_down, mock_up]
 
         typer = TextTyper()
-        typer._type_char("z")
+        typer._type_chunk("z")
 
         # Should post to HID event tap
         assert mock_post.call_count == 2
@@ -441,7 +438,7 @@ class TestTextTyperTypeChar:
         mock_create_event.side_effect = [mock_down, mock_up]
 
         typer = TextTyper()
-        typer._type_char("z")
+        typer._type_chunk("z")
 
         mock_set_flags.assert_any_call(mock_down, 0)
         mock_set_flags.assert_any_call(mock_up, 0)
@@ -458,13 +455,13 @@ class TestTextTyperFocusGuard:
     def test_stops_when_focus_moves(self, _src, _create, mock_set_unicode, _post, _sleep):
         from whisper_dictation.text_typer import TextTyper
 
-        pids = iter([100, 100, 200, 200, 200])
+        pids = iter([100, 100, 200, 200])
         with patch("whisper_dictation.text_typer._frontmost_pid", side_effect=lambda: next(pids)):
-            completed = TextTyper().type_text("x" * 35)
+            completed = TextTyper().type_text("x" * 75)
 
         assert completed is False
-        # Typed the first 20 chars (checked at 10 and 20), stopped before the rest.
-        assert mock_set_unicode.call_count == 2 * 20
+        # Typed the first two chunks, stopped before the rest.
+        assert mock_set_unicode.call_count == 2 * 2
 
     @patch("whisper_dictation.text_typer.time.sleep")
     @patch("whisper_dictation.text_typer.CGEventPost")
@@ -475,5 +472,57 @@ class TestTextTyperFocusGuard:
         from whisper_dictation.text_typer import TextTyper
 
         with patch("whisper_dictation.text_typer._frontmost_pid", return_value=100):
-            assert TextTyper().type_text("x" * 35) is True
-        assert mock_set_unicode.call_count == 2 * 35
+            assert TextTyper().type_text("x" * 75) is True
+        assert mock_set_unicode.call_count == 2 * 4
+
+
+class TestChunks:
+    """macOS silently drops anything past 20 UTF-16 units in one key event."""
+
+    @pytest.fixture
+    def typer(self):
+        from whisper_dictation.text_typer import TextTyper
+
+        with patch("whisper_dictation.text_typer.CGEventSourceCreate"):
+            return TextTyper()
+
+    @pytest.mark.parametrize("text", [
+        "a" * 19, "a" * 20, "a" * 21, "a" * 41, "🎉" * 25, "a" * 19 + "🎉b", "\n\nab\tc\n", "é日本" * 9,
+    ])
+    def test_nothing_is_lost_or_too_long(self, typer, text):
+        chunks = list(typer._chunks(text))
+        assert "".join(chunks) == text
+        assert all(1 <= len(c.encode("utf-16-le")) // 2 <= 20 for c in chunks)
+
+    def test_slow_typing_sends_one_character_at_a_time(self, monkeypatch):
+        from whisper_dictation.text_typer import TextTyper
+
+        monkeypatch.setenv("WISPERANK_SLOW_TYPING", "1")
+        with patch("whisper_dictation.text_typer.CGEventSourceCreate"):
+            assert list(TextTyper()._chunks("ab🎉")) == ["a", "b", "🎉"]
+
+    def test_real_events_carry_the_whole_chunk(self, typer):
+        """Uses real macOS events, but doesn't send them."""
+        from AppKit import NSEvent
+
+        text = "He said: “café” 🎉 ok"
+        sent = []
+        typer.source = None
+        with patch("whisper_dictation.text_typer.CGEventPost", side_effect=lambda _t, e: sent.append(e)):
+            typer._type_chunk(text)
+        assert NSEvent.eventWithCGEvent_(sent[0]).characters() == text  # key down
+
+
+def test_listener_ignores_text_we_type():
+    """A "v" typed while the replay hotkey is held must not replay again."""
+    import Quartz
+    from whisper_dictation.keyboard import OWN_EVENT, _resilient_listener_class
+
+    pressed = []
+    listener = _resilient_listener_class()(on_press=lambda key: pressed.append(key))
+    event = Quartz.CGEventCreateKeyboardEvent(None, 9, True)
+    listener._handle_message(None, Quartz.kCGEventKeyDown, event, None, False)
+    assert len(pressed) == 1
+    Quartz.CGEventSetIntegerValueField(event, Quartz.kCGEventSourceUserData, OWN_EVENT)
+    listener._handle_message(None, Quartz.kCGEventKeyDown, event, None, False)
+    assert len(pressed) == 1

@@ -902,6 +902,10 @@ class TestDictationAppSecureInputWarning:
         app.listener_started_at = time.monotonic()
         return app
 
+    @pytest.fixture(autouse=True)
+    def report_at_once(self, monkeypatch):
+        monkeypatch.setattr("whisper_dictation.dictation_app.SECURE_INPUT_SECONDS", 0)
+
     @patch("whisper_dictation.dictation_app.live_modifiers", return_value=set())
     @patch("whisper_dictation.dictation_app.secure_input_holder", return_value="Google Chrome")
     @patch("whisper_dictation.dictation_app.secure_input_enabled", return_value=True)
@@ -944,6 +948,27 @@ class TestDictationAppSecureInputWarning:
         assert "Secure Input" not in capsys.readouterr().err
         mock_holder.assert_not_called()
         assert app.secure_input_holder is None
+
+    @patch("whisper_dictation.dictation_app.live_modifiers", return_value=set())
+    @patch("whisper_dictation.dictation_app.secure_input_holder")
+    @patch("whisper_dictation.dictation_app.secure_input_enabled")
+    def test_a_short_moment_is_not_reported(
+        self, mock_enabled, mock_holder, _mods, capsys, monkeypatch
+    ):
+        monkeypatch.setattr("whisper_dictation.dictation_app.SECURE_INPUT_SECONDS", 3)
+        app = self._make_app()
+        for on in (True, True, False, True, False):
+            mock_enabled.return_value = on
+            app.poll_health()
+        assert "Secure Input" not in capsys.readouterr().err
+        mock_holder.assert_not_called()
+
+        mock_enabled.return_value = True
+        app.poll_health()
+        app._secure_input_since -= 4
+        app.poll_health()
+        app._holder_lookup.join(2)
+        assert "Secure Input" in capsys.readouterr().err
 
 
 class TestDictationAppThreadSafety:
@@ -1182,3 +1207,23 @@ class TestDictationAppKeyComboHotkey:
         assert app.is_recording is True
         app._on_press(self._d())
         assert app.is_recording is False
+
+
+def test_a_failing_clean_up_step_does_not_lose_the_dictation():
+    """LanguageTool restarts after idle time, which can fail on a busy Mac."""
+    from whisper_dictation.config import DictationConfig
+    from whisper_dictation.dictation_app import DictationApp
+
+    with patch("whisper_dictation.dictation_app.AudioFeedback"), \
+         patch("whisper_dictation.dictation_app.TextTyper"), \
+         patch("whisper_dictation.dictation_app.Transcriber"), \
+         patch("whisper_dictation.dictation_app.AudioRecorder"):
+        app = DictationApp(config=DictationConfig())
+    broken, working = MagicMock(), MagicMock()
+    broken.process.side_effect = RuntimeError("the server didn't start")
+    working.process.side_effect = str.upper
+    app.processors = [broken, working]
+    app.transcriber.transcribe.return_value = "hello"
+    app._process_recording(np.zeros(16000, dtype=np.float32))
+    app.typer.type_text.assert_called_once_with("HELLO ")
+    assert list(app.history) == ["HELLO"]

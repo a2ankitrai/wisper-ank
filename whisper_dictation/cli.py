@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .config import DictationConfig
 from .config_store import ConfigStore
+from . import log_format
 
 
 PID_FILE = Path.home() / ".whisper_dictation" / "wisperank.pid"
@@ -259,6 +260,7 @@ Options apply on top of your saved Settings, for this run only.
     )
 
     args = parser.parse_args()
+    log_format.install()
 
     other = _running_pid()
     if other:

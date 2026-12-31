@@ -27,6 +27,7 @@ from .keyboard import (
     secure_input_enabled,
     secure_input_holder,
 )
+from .live_transcriber import LiveTranscriber
 from .text_processors import (
     FillerRemover,
     SnippetExpander,
@@ -42,6 +43,18 @@ MODIFIER_SYMBOLS = {"ctrl": "⌃", "alt": "⌥", "shift": "⇧", "cmd": "⌘"}
 
 #: Set WISPERANK_LOG_TEXT=1 to write transcribed text to the log (debugging).
 LOG_TEXT = os.environ.get("WISPERANK_LOG_TEXT") == "1"
+
+#: Secure Input shorter than this isn't reported: password fields and terminals
+#: switch it on for a moment, dozens of times a day.
+SECURE_INPUT_SECONDS = 3
+
+#: Seconds between permission checks: often while the user is setting them up.
+PERMISSION_CHECK_SECONDS = 5
+PERMISSION_CHECK_SECONDS_MISSING = 2
+
+#: The main thread should run poll_health() twice a second. Silence for this
+#: long means that it hangs.
+HANG_SECONDS = 20
 
 #: How long a transient message ("No speech detected") stays in the menu.
 NOTICE_SECONDS = 10
@@ -88,6 +101,13 @@ class DictationApp:
     #: dictation, which looks like the app has stopped working.
     MAX_TOGGLE_SECONDS = 10 * 60
 
+    #: After this many seconds of nothing but zeros, reopen the microphone.
+    SILENT_MICROPHONE_SECONDS = 1.5
+
+    #: After this long without dictating, the models are freed (they hold
+    #: about 1 GB) and loaded again when the next recording starts.
+    MODEL_IDLE_SECONDS = 10 * 60
+
     def __init__(
         self,
         model_size: str = "base",
@@ -121,6 +141,7 @@ class DictationApp:
         # State
         self.is_recording = False
         self.recording_started_at = 0.0
+        self._microphone_checked = False  # during this recording
         self.running = True
         self.pressed_modifiers: set[str] = set()
         self.hotkey = config.hotkey
@@ -159,7 +180,12 @@ class DictationApp:
         # interleave their characters.
         self.audio_queue: queue.Queue = queue.Queue()
         self.processor: threading.Thread | None = None
+        # Works on the current recording while the user is still speaking.
+        self.live: LiveTranscriber | None = None
         self.pending = 0  # recordings queued or being transcribed
+
+        self.models_used_at = time.monotonic()
+        self.models_released = False  # freed after idle time
 
         # User-facing state for the menu bar (see status()).
         self.model_status = "loading"  # "loading" | "ready" | "error"
@@ -167,11 +193,14 @@ class DictationApp:
         self.notice: tuple[str, float] | None = None  # (message, shown at)
         self.permissions: dict[str, bool | None] = {}
         self._permissions_checked_at = 0.0
+        self._permission_check: threading.Thread | None = None
+        self._polled_at: float | None = None  # last poll_health(), see _check_for_hang
 
         # Name of the process holding macOS Secure Event Input while it blocks
         # the hotkey, else None (see _check_secure_input).
         self.secure_input_holder: str | None = None
         self._secure_input_on = False
+        self._secure_input_since: float | None = None
         self._holder_lookup: threading.Thread | None = None
 
         self.listener = None
@@ -197,6 +226,8 @@ class DictationApp:
             and current.multilingual == config.multilingual  # picks the engine
         ):
             loaded_model = current.model
+            if self.models_released:
+                load_model = False  # the next recording loads it
 
         transcriber = Transcriber(
             model_size=config.model_size,
@@ -285,7 +316,10 @@ class DictationApp:
             for field in self._PIPELINE_FIELDS
         ):
             self._build_pipeline(new_config)
-            self._warm_up_grammar()
+            if self.transcriber.loaded:
+                self.models_released = False
+                self.models_used_at = time.monotonic()
+                self._warm_up_grammar()
 
         with self.lock:
             self.hotkey = new_config.hotkey
@@ -306,6 +340,7 @@ class DictationApp:
         slow work and used to silently kill the hotkey until a restart.
         """
         while self.running:
+            self._check_for_hang()
             try:
                 command = self.commands.get(timeout=0.2)
             except queue.Empty:
@@ -316,25 +351,56 @@ class DictationApp:
                 if command == "start":
                     self.audio_feedback.play_start()
                     self.recorder.start()
+                    self.live = LiveTranscriber(self.transcriber, self.recorder.audio_chunks)
                 elif command in ("stop", "stop_forgotten"):
                     self.audio_feedback.play_stop()
                     # Grab the audio here (bounded), but transcribe on a
                     # separate thread: transcription can take seconds and must
                     # never delay the next recording.
+                    live, self.live = self.live, None
+                    if live is not None:
+                        live.cancel()  # even if this recording is never processed
                     audio = self.recorder.stop()
-                    self._spawn_processing(audio, type_result=command == "stop")
+                    self._spawn_processing(audio, type_result=command == "stop", live=live)
+                elif command == "check_microphone":
+                    self.recorder.reopen_if_silent()
                 elif command == "replay":
                     self._replay_last()
             except Exception as e:
                 print(f"❌ Recording error: {e}", file=sys.stderr)
                 self._show_notice(f"Microphone error: {e}")
+                if self.live is not None:
+                    self.live.cancel()
+                    self.live = None
                 with self.lock:
                     self.is_recording = False
             finally:
+                # Keeping these until the next command would keep the models too.
+                live = audio = None
                 self.command_started_at = None
                 self.commands.task_done()
 
-    def _spawn_processing(self, audio, type_result: bool = True):
+    def _check_for_hang(self):
+        """Log what every thread is doing if the main thread stops responding.
+
+        A hung main thread freezes the menu and delays the Mac's sleep, and
+        used to leave no trace in the log.
+        """
+        polled_at = self._polled_at
+        if polled_at is None or time.monotonic() - polled_at < HANG_SECONDS:
+            return
+        self._polled_at = None  # report once; the next poll re-arms this
+        print(
+            f"⚠️  The app's main thread hasn't responded for {HANG_SECONDS}s "
+            "(harmless if a menu or message was open). What it is doing:",
+            file=sys.stderr,
+        )
+        try:
+            faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+        except Exception as e:  # e.g. stderr isn't a real file
+            print(f"⚠️  No details available: {e}", file=sys.stderr)
+
+    def _spawn_processing(self, audio, type_result: bool = True, live=None):
         """Queue a finished recording for the (single) processing thread."""
         with self.lock:
             self.pending += 1
@@ -343,22 +409,24 @@ class DictationApp:
                     target=self._processing_loop, daemon=True
                 )
                 self.processor.start()
-        self.audio_queue.put((audio, type_result))
+        self.audio_queue.put((audio, type_result) if live is None else (audio, type_result, live))
 
     def _processing_loop(self):
         """Transcribe and type recordings one at a time, in recording order."""
         while self.running:
             try:
-                audio, type_result = self.audio_queue.get(timeout=0.2)
+                recording = self.audio_queue.get(timeout=0.2)
             except queue.Empty:
                 continue
             try:
                 with _full_speed("Transcribing dictation"):
-                    self._process_recording(audio, type_result)
+                    self._process_recording(*recording)
             except Exception as e:
                 print(f"❌ Error: {e}", file=sys.stderr)
             finally:
+                recording = None  # else it keeps the models until the next one
                 with self.lock:
+                    self.models_used_at = time.monotonic()
                     self.pending -= 1
                 self.audio_queue.task_done()
 
@@ -371,14 +439,35 @@ class DictationApp:
     def _start_recording(self):
         """Flag recording as active and queue the actual work. Caller holds lock."""
         self.is_recording = True
-        self.recording_started_at = time.monotonic()
+        self.recording_started_at = self.models_used_at = time.monotonic()
+        self._microphone_checked = False
+        if self.models_released:
+            # Load while the user speaks, so there is little or no extra wait.
+            self.models_released = False
+            threading.Thread(target=self._load_model, daemon=True).start()
         print("🎤 Recording... (release to transcribe)")
         self.commands.put("start")
 
     def _stop_recording(self):
         """Flag recording as finished and queue the actual work. Caller holds lock."""
         self.is_recording = False
+        self.models_used_at = time.monotonic()
         self.commands.put("stop")
+
+    def _check_microphone(self):
+        """Reopen a microphone that delivers only silence, once per recording.
+
+        Counts the audio received, not the time passed: some microphones just
+        need a while to open.
+        """
+        with self.lock:
+            if (
+                self.is_recording
+                and not self._microphone_checked
+                and self.recorder.silent_seconds > self.SILENT_MICROPHONE_SECONDS
+            ):
+                self._microphone_checked = True
+                self.commands.put("check_microphone")
 
     def _check_recording_length(self):
         """Finish a toggle recording that was probably left on by accident."""
@@ -390,8 +479,26 @@ class DictationApp:
             ):
                 return
             self.is_recording = False
+            self.models_used_at = time.monotonic()
             self.commands.put("stop_forgotten")
         print(f"⚠️  Recording reached {self.MAX_TOGGLE_SECONDS // 60} minutes, stopping it")
+
+    def _release_idle_models(self):
+        """Free the models' memory when nobody has dictated for a while."""
+        with self.lock:
+            if (
+                self.models_released
+                or self.is_recording
+                or self.pending
+                or self.model_status != "ready"
+                or time.monotonic() - self.models_used_at < self.MODEL_IDLE_SECONDS
+            ):
+                return
+            self.models_released = True
+            self.transcriber.unload()
+        if self.grammar_corrector is not None:
+            self.grammar_corrector.unload()
+        print("💤 Models released after idle time")
 
     @staticmethod
     def _remove_stale_recordings():
@@ -519,7 +626,7 @@ class DictationApp:
                 self._stop_recording()
 
     def _check_secure_input(self):
-        """Report Secure Event Input turning on or off.
+        """Report Secure Event Input staying on, and turning off again.
 
         While any process holds it, event taps get no key events, so the
         hotkey dies silently (Option+D types '∂') without the tap looking
@@ -527,6 +634,13 @@ class DictationApp:
         the holder lookup spawns subprocesses, so it only runs on a change.
         """
         enabled = secure_input_enabled()
+        now = time.monotonic()
+        if not enabled:
+            self._secure_input_since = None
+        elif self._secure_input_since is None:
+            self._secure_input_since = now
+        if enabled and now - self._secure_input_since < SECURE_INPUT_SECONDS:
+            return
         if enabled == self._secure_input_on:
             return
         self._secure_input_on = enabled
@@ -624,7 +738,25 @@ class DictationApp:
         }
         return mapping.get(key)
 
-    def _process_recording(self, audio=None, type_result: bool = True):
+    def _transcribe(self, audio, live: LiveTranscriber | None) -> str:
+        """Text of a recording, using the parts that are already done if any."""
+        if live is not None:
+            text = live.finish(audio)
+            if text is not None:
+                print(f"⚡ {len(live.texts)} part(s) were already transcribed while recording")
+                return text
+
+        with tempfile.NamedTemporaryFile(
+            prefix=RECORDING_PREFIX, suffix=".wav", delete=False
+        ) as f:
+            temp_path = Path(f.name)
+        try:
+            self.recorder.save_wav(audio, temp_path)
+            return self.transcriber.transcribe(temp_path)
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+    def _process_recording(self, audio=None, type_result: bool = True, live=None):
         """Process recorded audio: transcribe and apply processing pipeline.
 
         With type_result=False the text is only kept for the replay hotkey.
@@ -641,15 +773,8 @@ class DictationApp:
             print("🎯 Ready...")
             return
 
-        # Save to temp file
-        with tempfile.NamedTemporaryFile(
-            prefix=RECORDING_PREFIX, suffix=".wav", delete=False
-        ) as f:
-            temp_path = Path(f.name)
-
         try:
-            self.recorder.save_wav(audio, temp_path)
-            text = self.transcriber.transcribe(temp_path)
+            text = self._transcribe(audio, live)
             if self.model_status != "ready":  # a failed first load recovered
                 self.model_status = "ready"
                 self.problem = None
@@ -660,7 +785,12 @@ class DictationApp:
                 # Apply text processing pipeline
                 processed = text
                 for processor in self.processors:
-                    new_text = processor.process(processed)
+                    try:
+                        new_text = processor.process(processed)
+                    except Exception as e:
+                        # Better typed without this step than lost.
+                        print(f"⚠️  {type(processor).__name__} skipped: {e}", file=sys.stderr)
+                        continue
                     if new_text != processed:
                         processor_name = type(processor).__name__
                         print(f"✨ {processor_name}: {_describe(new_text)}")
@@ -672,6 +802,7 @@ class DictationApp:
                     self._show_notice("Only filler words were heard, so nothing was typed.")
                     return
                 self.history.append(processed)
+                print(f"✅ Text ready {time.monotonic() - started:.1f}s after recording stopped")
                 if not type_result:
                     replay = format_hotkey(*self.replay_hotkey)
                     self._show_notice(
@@ -693,8 +824,6 @@ class DictationApp:
         except Exception as e:
             print(f"❌ Error: {e}", file=sys.stderr)
             self._show_notice(f"Transcription failed: {e}")
-        finally:
-            temp_path.unlink(missing_ok=True)
 
         print("🎯 Ready...")
 
@@ -704,7 +833,8 @@ class DictationApp:
         """Load the speech model in the background (first run downloads it)."""
         transcriber = self.transcriber
         try:
-            transcriber.load()
+            with _full_speed("Loading speech model"):
+                transcriber.load()
         except Exception as e:
             print(f"❌ Could not load the speech model: {e}", file=sys.stderr)
             if transcriber is self.transcriber:
@@ -715,9 +845,12 @@ class DictationApp:
                 )
             return
         if transcriber is self.transcriber:
+            # Downloading can take longer than MODEL_IDLE_SECONDS.
+            self.models_used_at = time.monotonic()
             self.model_status = "ready"
             self.problem = None
         self._warm_up_grammar()
+        self.models_used_at = time.monotonic()
 
     def _warm_up_grammar(self) -> None:
         """Load the grammar checker now rather than during the first dictation."""
@@ -734,16 +867,34 @@ class DictationApp:
         self.notice = (message, time.monotonic())
 
     def _check_permissions(self, force: bool = False) -> None:
-        """Refresh self.permissions (at most every 2s unless forced).
+        """Refresh self.permissions every so often, or right now if forced.
+
+        Asks macOS on a separate thread: it takes 25-90 ms, and could hang the
+        menu if macOS is slow to answer.
 
         A keyboard tap created before Input Monitoring and Accessibility were
         both granted never receives events, so when either gets granted the
         listener is restarted.
         """
         now = time.monotonic()
-        if not force and now - self._permissions_checked_at < 2:
+        if force:
+            self._permissions_checked_at = now
+            self._refresh_permissions()
+            return
+        interval = (
+            PERMISSION_CHECK_SECONDS_MISSING
+            if self.missing_permissions()
+            else PERMISSION_CHECK_SECONDS
+        )
+        if now - self._permissions_checked_at < interval:
+            return
+        if self._permission_check is not None and self._permission_check.is_alive():
             return
         self._permissions_checked_at = now
+        self._permission_check = threading.Thread(target=self._refresh_permissions, daemon=True)
+        self._permission_check.start()
+
+    def _refresh_permissions(self) -> None:
         before = dict(self.permissions)
         self.permissions = permissions.check_all()
         newly_granted = [
@@ -799,11 +950,11 @@ class DictationApp:
         """
         if signum == signal.SIGHUP:
             return
-        print(f"\n👋 Received signal {signum}, shutting down...")
         self.running = False
         # If the main thread is wedged in a blocking OS call, a graceful exit
         # can never happen; force one shortly after.
         threading.Timer(3.0, self._force_exit).start()
+        print(f"\n👋 Received signal {signum}, shutting down...")
 
     @staticmethod
     def _force_exit():
@@ -917,7 +1068,10 @@ class DictationApp:
         rumps.Timer — exactly one of those two drives it in a given run,
         they are mutually exclusive main-thread owners.
         """
+        self._polled_at = time.monotonic()
         self._check_recording_length()
+        self._check_microphone()
+        self._release_idle_models()
 
         if not self.listener.running:
             # The listener thread died (permissions revoked, tap creation
@@ -943,6 +1097,7 @@ class DictationApp:
 
         if self.listener.ensure_tap_enabled():
             print("⚠️  Event tap was disabled by macOS, re-enabled it")
+            self._permissions_checked_at = 0.0  # a permission may be gone: look now
 
         self._resync_modifiers()
         self._check_permissions()

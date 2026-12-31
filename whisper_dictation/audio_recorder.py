@@ -26,10 +26,21 @@ class AudioRecorder:
 
     IDLE_RELEASE_SECONDS = 120.0
 
+    #: A working microphone always picks up some noise. Below this level the
+    #: stream is dead: it sometimes delivers only zeros (seen with a USB webcam).
+    SILENCE_LEVEL = 1e-4
+
     def __init__(self, sample_rate: int = 16000, idle_release: float | None = IDLE_RELEASE_SECONDS):
         self.sample_rate = sample_rate
         self.idle_release = idle_release
         self.recording = False
+        self.heard_sound = False  # anything at all, since recording started
+        self._silent_samples = 0  # received before heard_sound, since (re)opening
+        self._reopened = False  # during this recording
+        # Some microphones send zeros until somebody speaks (noise gates, virtual
+        # and muted ones). Reopening those doesn't help, and loses speech.
+        self._sends_zeros = False
+        self._opened = 0  # streams opened so far; only the last one may record
         self.audio_chunks: list[np.ndarray] = []
         self.stream = None
         self.lock = threading.Lock()
@@ -48,6 +59,11 @@ class AudioRecorder:
         chunks = self.audio_chunks
         if self.recording:
             chunks.append(indata.copy())
+            if not self.heard_sound:
+                if np.abs(indata).max() > self.SILENCE_LEVEL:
+                    self.heard_sound = True
+                else:
+                    self._silent_samples += len(indata)
 
     def _ensure_stream(self):
         """Open the shared input stream, or replace it if it died."""
@@ -73,12 +89,35 @@ class AudioRecorder:
         self.stream = stream
         print("🎙️  Microphone opened")
 
+    @property
+    def silent_seconds(self) -> float:
+        """Seconds of zeros received, if the microphone seems to be dead, else 0."""
+        if not self.recording or self.heard_sound or self._sends_zeros:
+            return 0.0
+        return self._silent_samples / self.sample_rate
+
+    def _learn_from_silence(self) -> None:
+        """Remember if reopening the microphone was no use (see _sends_zeros)."""
+        if self._silent_samples > self.sample_rate / 2:
+            if self._reopened:
+                self._sends_zeros = True
+        elif self.heard_sound:
+            self._sends_zeros = False
+
     def _open_stream(self):
+        self._opened += 1
+        this = self._opened
+
+        def callback(*args):
+            # A stream that is slow to close must not add to the recording.
+            if self._opened == this:
+                self._audio_callback(*args)
+
         stream = sd.InputStream(
             samplerate=self.sample_rate,
             channels=1,
             dtype="float32",
-            callback=self._audio_callback,
+            callback=callback,
         )
         stream.start()
         return stream
@@ -125,8 +164,32 @@ class AudioRecorder:
         with self.lock:
             self._cancel_idle_timer()
             self.audio_chunks = []
+            self.heard_sound = False
+            self._silent_samples = 0
+            self._reopened = False
             self.recording = True
 
+        try:
+            self._ensure_stream()
+        except Exception:
+            with self.lock:
+                self.recording = False
+            raise
+
+    def reopen_if_silent(self) -> None:
+        """Reopen the microphone if this recording is getting only zeros.
+
+        Call from the thread that starts and stops recordings.
+        """
+        if not self.recording or self.heard_sound:
+            return
+        print("⚠️  The microphone delivers only silence, reopening it", file=sys.stderr)
+        stream, self.stream = self.stream, None
+        if stream is not None:
+            self._close_stream(stream)
+        self._reset_portaudio()
+        self._silent_samples = 0
+        self._reopened = True
         try:
             self._ensure_stream()
         except Exception:
@@ -140,6 +203,8 @@ class AudioRecorder:
         The stream stays open for a while; see the class docstring.
         """
         with self.lock:
+            if self.recording:
+                self._learn_from_silence()
             self.recording = False
             chunks, self.audio_chunks = self.audio_chunks, []
             self._schedule_idle_release()

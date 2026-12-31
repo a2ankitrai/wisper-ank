@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import platform
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,6 +25,11 @@ MODEL_FILES = {
     "large-v3-turbo": "ggml-large-v3-turbo-q5_0.bin",
     "large-v3": "ggml-large-v3-q5_0.bin",
 }
+
+#: Whisper says that a sentence ends where the voice stops: this many samples
+#: before the pause. Its times are sometimes rounded to whole seconds.
+VOICE_STOPS_BEFORE = 8000
+TOLERANCE = 19200
 
 
 def gpu_available() -> bool:
@@ -54,6 +60,8 @@ class GpuWhisperModel:
         import numpy as np
         from pywhispercpp.model import Model
 
+        # whisper.cpp crashes if two threads use one model at the same time.
+        self._lock = threading.Lock()
         self._model = Model(
             _model_file(model_size),
             redirect_whispercpp_logs_to=None,
@@ -65,19 +73,24 @@ class GpuWhisperModel:
 
     def transcribe(
         self,
-        audio_path: str,
+        audio,
         language: str | None = None,
         task: str = "transcribe",
         vad_parameters: dict | None = None,
         hotwords: list[str] | None = None,
         **_ignored,
     ):
-        """Return (segments, None), like faster-whisper."""
+        """Return (segments, None), like faster-whisper.
+
+        `audio` is a file, or 16 kHz samples. A segment's `pause_after` is a
+        sample inside the pause that probably follows it, or None.
+        """
         import numpy as np
         from faster_whisper.audio import decode_audio
         from faster_whisper.vad import collect_chunks, get_speech_timestamps
 
-        audio = decode_audio(str(Path(audio_path)), sampling_rate=16000)
+        if not isinstance(audio, np.ndarray):
+            audio = decode_audio(str(Path(audio)), sampling_rate=16000)
         # Whisper makes up text for silence, so only give it the speech.
         speech = get_speech_timestamps(audio, **(vad_parameters or {}))
         if not speech:
@@ -92,12 +105,32 @@ class GpuWhisperModel:
         prompt = f"Hello. This is about {', '.join(hotwords)}." if hotwords else ""
 
         # These stay set between calls, so always pass every one of them.
-        segments = self._model.transcribe(
-            np.ascontiguousarray(audio, dtype=np.float32),
-            language=language or "auto",
-            translate=task == "translate",
-            initial_prompt=prompt,
-            carry_initial_prompt=bool(prompt),
-            suppress_nst=True,  # no "[silence]" or "(music)"
-        )
-        return [SimpleNamespace(text=s.text) for s in segments], None
+        with self._lock:
+            segments = self._model.transcribe(
+                np.ascontiguousarray(audio, dtype=np.float32),
+                language=language or "auto",
+                translate=task == "translate",
+                initial_prompt=prompt,
+                carry_initial_prompt=bool(prompt),
+                suppress_nst=True,  # no "[silence]" or "(music)"
+            )
+        return [
+            SimpleNamespace(text=s.text, pause_after=_pause_near(s.t1 * 160, speech))
+            for s in segments  # t1 is in units of 10 ms
+        ], None
+
+
+def _pause_near(end: int, speech: list[dict]) -> int | None:
+    """A sample in the pause where a segment probably ended, or None.
+
+    `end` is a position in the audio that Whisper got. That is only the speech,
+    so this finds which two stretches of it were joined closest to there, and
+    returns the middle of the silence between them.
+    """
+    joint, best, best_distance = 0, None, TOLERANCE
+    for before, after in zip(speech, speech[1:]):
+        joint += before["end"] - before["start"]
+        distance = abs(joint - VOICE_STOPS_BEFORE - end)
+        if distance <= best_distance:
+            best, best_distance = (before["end"] + after["start"]) // 2, distance
+    return best

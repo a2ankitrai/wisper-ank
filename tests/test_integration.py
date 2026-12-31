@@ -83,9 +83,7 @@ class TestEndToEndFlow:
         app.running = False
         worker.join(timeout=2)
 
-        # Verify text was typed (12 chars in "Hello world " including space)
-        # Each char = 2 events (down + up)
-        assert mock_create_event.call_count >= 20
+        assert mock_create_event.call_count == 2  # one key press: down + up
 
 
 class TestAudioToTranscriptionFlow:
@@ -155,17 +153,8 @@ class TestTranscriptionToTypingFlow:
         typer = TextTyper()
         typer.type_text("Hello, world!")
 
-        # Verify each character was typed
-        expected_chars = list("Hello, world!")
-
-        # Check unicode was set for each char (2 calls per char: down + up)
-        unicode_calls = mock_set_unicode.call_args_list
-        typed_chars = []
-        for i in range(0, len(unicode_calls), 2):
-            char = unicode_calls[i][0][2]
-            typed_chars.append(char)
-
-        assert typed_chars == expected_chars
+        typed = "".join(c.args[2] for c in mock_set_unicode.call_args_list[::2])  # key downs
+        assert typed == "Hello, world!"
 
 
 class TestErrorRecovery:
@@ -332,8 +321,8 @@ class TestEdgeCases:
         special_text = "café résumé naïve"
         typer.type_text(special_text)
 
-        # Verify unicode was set for each character
-        assert mock_set_unicode.call_count == len(special_text) * 2
+        typed = "".join(c.args[2] for c in mock_set_unicode.call_args_list[::2])  # key downs
+        assert typed == special_text
 
     @patch("whisper_dictation.text_typer.time.sleep")
     @patch("whisper_dictation.text_typer.CGEventPost")
@@ -358,5 +347,5 @@ class TestEdgeCases:
         emoji_text = "👋🌍"
         typer.type_text(emoji_text)
 
-        # Should attempt to type emoji (2 chars × 2 events)
-        assert mock_create_event.call_count == 4
+        # Each emoji counts as two units, or macOS would cut the last one off.
+        mock_set_unicode.assert_called_with(mock_event, 4, emoji_text)

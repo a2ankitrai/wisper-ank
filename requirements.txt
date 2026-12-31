@@ -9,7 +9,7 @@ av<19
 pywhispercpp>=1.5.3,<2; platform_machine == "arm64"
 sounddevice
 numpy
-pynput
+pynput>=1.8
 pyobjc-framework-Quartz
 pyobjc-framework-ApplicationServices
 pyobjc-framework-Cocoa

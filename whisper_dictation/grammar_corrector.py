@@ -7,6 +7,7 @@ import sys
 import threading
 from abc import abstractmethod
 
+from . import grammar_worker
 from .text_processors import TextProcessor
 
 
@@ -25,6 +26,9 @@ class GrammarCorrector(TextProcessor):
     def warm_up(self) -> None:
         """Load the checker ahead of time so the first dictation isn't slow."""
 
+    def unload(self) -> None:
+        """Free the checker's memory; it loads again on the next use."""
+
 
 class LanguageToolCorrector(GrammarCorrector):
     """Corrects grammar using LanguageTool (rule-based, lazy-loaded)."""
@@ -32,18 +36,30 @@ class LanguageToolCorrector(GrammarCorrector):
     def __init__(self, language: str = "en-US"):
         self.language = language
         self._tool = None
+        self._load_lock = threading.Lock()
 
     def warm_up(self) -> None:
         self._load_tool()
 
     def _load_tool(self):
         """Lazy-load LanguageTool on first use."""
-        if self._tool is None:
-            import language_tool_python
-            print("⏳ Loading LanguageTool grammar checker...")
-            self._tool = language_tool_python.LanguageTool(self.language)
-            print("✅ Grammar checker loaded!")
-        return self._tool
+        with self._load_lock:
+            if self._tool is None:
+                import language_tool_python
+                print("⏳ Loading LanguageTool grammar checker...")
+                self._tool = language_tool_python.LanguageTool(self.language)
+                print("✅ Grammar checker loaded!")
+            return self._tool
+
+    def unload(self) -> None:
+        if not self._load_lock.acquire(blocking=False):
+            return  # being loaded, so about to be used
+        try:
+            tool, self._tool = self._tool, None
+        finally:
+            self._load_lock.release()
+        if tool is not None:
+            tool.close()  # stops its Java server
 
     def correct(self, text: str) -> str:
         """Apply grammar corrections to text."""
@@ -55,10 +71,15 @@ class LanguageToolCorrector(GrammarCorrector):
 
 
 class GramformerCorrector(GrammarCorrector):
-    """Corrects grammar using Gramformer (AI-based transformer model, lazy-loaded)."""
+    """Corrects grammar using Gramformer (AI-based transformer model, lazy-loaded).
+
+    Normally runs the compressed model in a helper process (grammar_worker);
+    falls back to Gramformer on PyTorch if that can't be set up.
+    """
 
     def __init__(self):
         self._model = None
+        self._worker_failed = False  # don't try again after every idle release
         self._load_lock = threading.Lock()
 
     def warm_up(self) -> None:
@@ -69,8 +90,29 @@ class GramformerCorrector(GrammarCorrector):
         with self._load_lock:
             return self._load_model_locked()
 
+    def unload(self) -> None:
+        if not self._load_lock.acquire(blocking=False):
+            return  # being loaded, so about to be used
+        try:
+            if self._model == "unavailable":
+                return
+            model, self._model = self._model, None
+        finally:
+            self._load_lock.release()
+        if isinstance(model, grammar_worker.GrammarWorker):
+            model.close()
+
     def _load_model_locked(self):
         if self._model is None:
+            if not self._worker_failed:
+                try:
+                    print("⏳ Loading Gramformer AI grammar checker...")
+                    self._model = grammar_worker.start()
+                    print("✅ Gramformer loaded!")
+                    return self._model
+                except Exception as e:
+                    self._worker_failed = True
+                    print(f"⚠️  Can't use the fast grammar model, using PyTorch: {e}", file=sys.stderr)
             try:
                 # Patch for transformers>=4.40 compatibility (use_auth_token -> token)
                 import transformers
@@ -108,17 +150,33 @@ class GramformerCorrector(GrammarCorrector):
         if model == "unavailable":
             return text
 
-        # The model writes at most ~128 tokens, so a whole dictation sent at
+        # The model writes at most ~64 tokens, so a whole dictation sent at
         # once loses everything past that point. Correct one sentence at a time.
         pieces = re.split(r"(?<=[.!?…])(\s+)", text)
+        if isinstance(model, grammar_worker.GrammarWorker):
+            return "".join(self._correct_with_worker(model, pieces))
         return "".join(
             piece if not piece.strip() else self._correct_sentence(model, piece)
             for piece in pieces
         )
 
+    def _correct_with_worker(self, worker, pieces: list[str]) -> list[str]:
+        """Correct all sentences in one go, which is faster than one by one."""
+        todo = [i for i, p in enumerate(pieces) if p.strip() and len(p.split()) <= self.MAX_WORDS]
+        try:
+            corrected = worker.correct([pieces[i] for i in todo])
+        except Exception as e:
+            print(f"⚠️  Gramformer error: {e}", file=sys.stderr)
+            self.unload()  # the next dictation starts a new one
+            return pieces
+        result = list(pieces)
+        for i, sentence in zip(todo, corrected):
+            result[i] = self._accept(pieces[i], sentence)
+        return result
+
     # A correction this much shorter than its input was cut off, not fixed.
     MIN_LENGTH_RATIO = 0.8
-    # Longer runs can exceed the model's output limit, so leave them as spoken.
+    # Surely over the model's limit (see grammar_worker.MAX_TOKENS), so not even tried.
     MAX_WORDS = 60
 
     @staticmethod
@@ -134,10 +192,14 @@ class GramformerCorrector(GrammarCorrector):
 
         tokenizer = model.correction_tokenizer
         input_ids = tokenizer.encode("gec: " + sentence, return_tensors="pt")
+        if input_ids.shape[1] > grammar_worker.MAX_TOKENS:
+            return sentence
         with torch.inference_mode():
             output = model.correction_model.generate(
                 input_ids.to(model.device), max_length=256, num_beams=1, do_sample=False
             )
+        if len(output[0]) > grammar_worker.MAX_TOKENS:
+            return sentence
         return tokenizer.decode(output[0], skip_special_tokens=True).strip()
 
     def _correct_sentence(self, model, sentence: str) -> str:
@@ -148,6 +210,10 @@ class GramformerCorrector(GrammarCorrector):
         except Exception as e:
             print(f"⚠️  Gramformer error: {e}", file=sys.stderr)
             return sentence
+        return self._accept(sentence, corrected)
+
+    def _accept(self, sentence: str, corrected: str) -> str:
+        """The correction, or the original if the model cut it off."""
         if not corrected:
             return sentence
         if len(corrected) < len(sentence.strip()) * self.MIN_LENGTH_RATIO:

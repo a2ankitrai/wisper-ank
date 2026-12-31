@@ -158,18 +158,25 @@ doesn't land in the wrong window. Press `⌃⌥V` in the right place to type it 
 
 ### Long dictations
 
-WisperAnk transcribes after you stop, so the longer you speak, the longer you wait. Measured
-on an M4 Pro with the `small` model and Gramformer:
+Measured on an M4 Pro with the `small` model and Gramformer:
 
 | You speak for | Transcribe | Grammar | Type it out | Total wait |
 |---|---|---|---|---|
-| 1 minute | 2 s | 2 s | 10 s | about 15 s |
-| 3 minutes | 6 s | 7 s | 29 s | about 45 s |
-| 10 minutes (estimated) | 30 s | 25 s | 1.5 min | about 2.5 min |
+| 1 minute | 2 s | 2 s | 1 s | about 5 s |
+| 3 minutes | 6 s | 7 s | 2 s | about 15 s |
+| 10 minutes (estimated) | 30 s | 25 s | 5 s | about 1 min |
+
+**Add a word to your dictionary to make long dictations faster.** With at least one dictionary
+or hint word, on Apple Silicon and in English, WisperAnk transcribes finished sentences while
+you are still speaking. Only the last 20–30 seconds are left when you stop, so the *Transcribe*
+column stays at about 1–2 s however long you speak.
 
 Nothing is typed until you stop, so you can switch between apps while you speak. Go to the
 app you want the text in before you stop. Grammar correction runs on the CPU, so it takes
 longer while other apps keep the Mac busy.
+
+After 10 minutes without dictating, WisperAnk frees the memory its models use (about 1 GB
+with the largest ones). They load again while you speak your next dictation.
 
 - **Up to about a minute** at a time feels quick. Past three minutes the wait is noticeable.
 - **In toggle mode, 10 minutes is the limit.** Recording then stops with the usual *pop*, and
@@ -283,7 +290,8 @@ brew install openjdk
 ```
 
 **Grammar correction: Gramformer** (AI-based; ~2 GB including PyTorch and its model; adds
-about half a second per dictation, and the first use downloads the model):
+about half a second per dictation. The first use downloads the model and compresses it to
+~220 MB, which makes it 2–4 times faster and keeps PyTorch out of memory):
 
 ```bash
 ~/.wisperank/venv/bin/pip install torch git+https://github.com/PrithivirajDamodaran/Gramformer.git
@@ -351,6 +359,11 @@ Python don't affect WisperAnk.)
 The Python it was installed with was removed (for example `brew uninstall`, or a switch to a
 new Python version). Run the [install line](#install) again.
 
+#### Only some letters arrive in one app
+WisperAnk types up to 20 characters per key press, which a few apps (some remote desktops and
+games) may not understand. To type one character at a time, start it with
+`WISPERANK_SLOW_TYPING=1 ./start_dictation.sh` from the install folder.
+
 #### Transcription is slow
 Choose a smaller model in Settings. On Apple Silicon, make sure Terminal isn't running under
 Rosetta when you install (`uname -m` should print `arm64`).
@@ -416,16 +429,23 @@ rm -rf ~/.cache/huggingface/hub/models--Systran--faster-whisper-*
 2. **Recording.** `sounddevice` captures 16 kHz mono audio. The microphone opens on
    the first dictation and stays open so the next one starts instantly. It is
    released 2 minutes after the last dictation, which turns off macOS's orange
-   microphone dot.
+   microphone dot. If the microphone delivers only silence, it is reopened while you
+   speak.
 3. **Transcription.** `whisper.cpp` turns the audio into text on the Mac's GPU. If the
-   GPU can't be used, `faster-whisper` does it on the CPU (`WISPERANK_CPU=1` forces this). The
-   model loads in the background at startup; the first run downloads it.
+   GPU can't be used, `faster-whisper` does it on the CPU (`WISPERANK_CPU=1` forces this).
+   Long recordings are transcribed in parts, cut between sentences, while you are speaking
+   (GPU, English, with at least one dictionary or hint word). If a part fails, the whole
+   recording is transcribed again. The model loads in the background at startup; the first
+   run downloads it. After 10 minutes without dictating it is freed, and loaded again when
+   the next recording starts.
 4. **Clean-up.** The text passes through processors, in order: personal dictionary,
    filler removal, snippets, grammar (optional) and translation (optional).
    Gramformer corrects one sentence at a time, because its model can only write a
-   short piece of text in one go.
+   short piece of text in one go. Sentences of over about 45 words are left as spoken. The
+   model runs compressed (8-bit) in a small helper
+   process, which stops when WisperAnk is idle so that macOS gets all its memory back.
 5. **Typing.** The result is typed into the focused app with macOS keyboard events
-   (`CGEvent`). Typing stops if you switch to another app partway through.
+   (`CGEvent`), 20 characters at a time. Typing stops if you switch to another app partway through.
 
 **The app and macOS permissions.** macOS grants Microphone, Input Monitoring and
 Accessibility to a specific app. `build_app.sh` builds `WisperAnk.app` around a small
@@ -461,10 +481,13 @@ whisper_dictation/
 ├── audio_feedback.py      start and stop sounds
 ├── transcriber.py         loads the speech model and transcribes
 ├── gpu_model.py           whisper.cpp on the GPU
+├── live_transcriber.py    transcribes long recordings while you speak
 ├── text_processors.py     dictionary, filler removal, snippets
 ├── grammar_corrector.py   LanguageTool / Gramformer
+├── grammar_worker.py      runs the compressed Gramformer model in a helper process
 ├── translator.py          Argos Translate
 ├── text_typer.py          types text via CGEvents
+├── log_format.py          timestamps in the log
 └── app_identity.py        Dock name, icon and menu
 assets/                    images used in this README
 tests/                     pytest suite

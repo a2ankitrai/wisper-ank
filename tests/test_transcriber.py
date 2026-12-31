@@ -23,7 +23,7 @@ class TestTranscriberInit:
         Transcriber()
 
         mock_whisper_model.assert_called_once_with(
-            "base", device="cpu", compute_type="int8"
+            "base", device="cpu", compute_type="int8", local_files_only=False
         )
 
     @patch("whisper_dictation.transcriber.WhisperModel")
@@ -34,7 +34,7 @@ class TestTranscriberInit:
         Transcriber(model_size="small")
 
         mock_whisper_model.assert_called_once_with(
-            "small", device="cpu", compute_type="int8"
+            "small", device="cpu", compute_type="int8", local_files_only=False
         )
 
     @patch("whisper_dictation.transcriber.WhisperModel")
