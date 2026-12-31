@@ -43,7 +43,7 @@ class TestGpuWhisperModel:
     @pytest.fixture
     def engine(self):
         native = MagicMock()
-        native.Model.return_value.transcribe.return_value = [SimpleNamespace(text=" Hello")]
+        native.Model.return_value.transcribe.return_value = [SimpleNamespace(text=" Hello", t1=100)]
         modules = {"pywhispercpp": MagicMock(), "pywhispercpp.model": native}
         with patch.dict(sys.modules, modules), \
              patch.object(gpu_model, "_model_file", return_value="m.bin"):

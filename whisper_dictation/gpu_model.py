@@ -26,6 +26,11 @@ MODEL_FILES = {
     "large-v3": "ggml-large-v3-q5_0.bin",
 }
 
+#: Whisper says that a sentence ends where the voice stops: this many samples
+#: before the pause. Its times are sometimes rounded to whole seconds.
+VOICE_STOPS_BEFORE = 8000
+TOLERANCE = 19200
+
 
 def gpu_available() -> bool:
     """True on Apple Silicon with whisper.cpp installed (WISPERANK_CPU=1 opts out)."""
@@ -77,7 +82,8 @@ class GpuWhisperModel:
     ):
         """Return (segments, None), like faster-whisper.
 
-        `audio` is a file, or 16 kHz samples.
+        `audio` is a file, or 16 kHz samples. A segment's `pause_after` is a
+        sample inside the pause that probably follows it, or None.
         """
         import numpy as np
         from faster_whisper.audio import decode_audio
@@ -108,4 +114,23 @@ class GpuWhisperModel:
                 carry_initial_prompt=bool(prompt),
                 suppress_nst=True,  # no "[silence]" or "(music)"
             )
-        return [SimpleNamespace(text=s.text) for s in segments], None
+        return [
+            SimpleNamespace(text=s.text, pause_after=_pause_near(s.t1 * 160, speech))
+            for s in segments  # t1 is in units of 10 ms
+        ], None
+
+
+def _pause_near(end: int, speech: list[dict]) -> int | None:
+    """A sample in the pause where a segment probably ended, or None.
+
+    `end` is a position in the audio that Whisper got. That is only the speech,
+    so this finds which two stretches of it were joined closest to there, and
+    returns the middle of the silence between them.
+    """
+    joint, best, best_distance = 0, None, TOLERANCE
+    for before, after in zip(speech, speech[1:]):
+        joint += before["end"] - before["start"]
+        distance = abs(joint - VOICE_STOPS_BEFORE - end)
+        if distance <= best_distance:
+            best, best_distance = (before["end"] + after["start"]) // 2, distance
+    return best

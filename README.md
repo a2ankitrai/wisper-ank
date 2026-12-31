@@ -167,8 +167,8 @@ Measured on an M4 Pro with the `small` model and Gramformer:
 | 10 minutes (estimated) | 30 s | 25 s | 5 s | about 1 min |
 
 **Add a word to your dictionary to make long dictations faster.** With at least one dictionary
-or hint word, on Apple Silicon and in English, WisperAnk transcribes at your pauses while you
-are still speaking. Only the last 20–30 seconds are left when you stop, so the *Transcribe*
+or hint word, on Apple Silicon and in English, WisperAnk transcribes finished sentences while
+you are still speaking. Only the last 20–30 seconds are left when you stop, so the *Transcribe*
 column stays at about 1–2 s however long you speak.
 
 Nothing is typed until you stop, so you can switch between apps while you speak. Go to the
@@ -433,7 +433,7 @@ rm -rf ~/.cache/huggingface/hub/models--Systran--faster-whisper-*
    speak.
 3. **Transcription.** `whisper.cpp` turns the audio into text on the Mac's GPU. If the
    GPU can't be used, `faster-whisper` does it on the CPU (`WISPERANK_CPU=1` forces this).
-   Long recordings are transcribed in parts, cut at pauses, while you are still speaking
+   Long recordings are transcribed in parts, cut between sentences, while you are speaking
    (GPU, English, with at least one dictionary or hint word). If a part fails, the whole
    recording is transcribed again. The model loads in the background at startup; the first
    run downloads it. After 10 minutes without dictating it is freed, and loaded again when

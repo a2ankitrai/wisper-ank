@@ -98,6 +98,13 @@ class Transcriber:
 
     def transcribe(self, audio: Path | np.ndarray) -> str:
         """Transcribe an audio file, or 16 kHz samples, to text."""
+        return " ".join(s.text.strip() for s in self.transcribe_segments(audio)).strip()
+
+    def transcribe_segments(self, audio: Path | np.ndarray) -> list:
+        """Like transcribe(), but in the pieces that Whisper returns.
+
+        On the GPU they have a `pause_after`, see GpuWhisperModel.
+        """
         self.load()
         # faster-whisper takes the hotwords as one string.
         hotwords = self.hotwords or None
@@ -120,5 +127,4 @@ class Transcriber:
             hotwords=hotwords,
         )
 
-        text = " ".join(segment.text.strip() for segment in segments)
-        return text.strip()
+        return list(segments)

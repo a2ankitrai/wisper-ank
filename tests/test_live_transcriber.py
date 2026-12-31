@@ -1,6 +1,7 @@
 """Tests for transcribing long recordings in parts while they are being made."""
 
 import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -15,8 +16,8 @@ RATE = LiveTranscriber.SAMPLE_RATE
 
 
 def recording(seconds, pauses=()):
-    """Every sample is unique, so lost or repeated audio shows; pauses are 0."""
-    audio = np.arange(1, seconds * RATE + 1, dtype=np.float32)
+    """Second n is the word "wn"; pauses are 0 (and their words are not said)."""
+    audio = np.repeat(np.arange(1, seconds + 1, dtype=np.float32), RATE)
     for start, end in pauses:
         audio[int(start * RATE):int(end * RATE)] = 0
     return audio
@@ -35,15 +36,38 @@ def find_speech(audio, min_silence_duration_ms=500, **_):
     return merged
 
 
-class FakeTranscriber:
+class FakeWhisper:
+    """Ends a sentence where one ends, but also wherever its audio ends.
+
+    `ends` are the seconds where a sentence really ends.
+    """
+
     supports_live = True
 
-    def __init__(self):
-        self.parts = []
+    def __init__(self, ends=()):
+        self.ends = ends
+        self.calls = 0
+        self.pause_error = 0  # seconds that pause_after is wrong
+
+    def transcribe_segments(self, audio):
+        self.calls += 1
+        segments, words = [], []
+        values = [int(v) for v in dict.fromkeys(audio.tolist()) if v]
+        for n in values:
+            words.append(f"w{n}")
+            if n in self.ends or n == values[-1]:
+                last = int(np.flatnonzero(audio == n)[-1])
+                pause = last + RATE // 2
+                quiet = pause < len(audio) and audio[pause] == 0
+                segments.append(SimpleNamespace(
+                    text=" " + " ".join(words) + ".",
+                    pause_after=pause + self.pause_error * RATE if quiet else None,
+                ))
+                words = []
+        return segments
 
     def transcribe(self, audio):
-        self.parts.append(audio)
-        return f"part{len(self.parts)}"
+        return " ".join(s.text.strip() for s in self.transcribe_segments(audio))
 
 
 @pytest.fixture(autouse=True)
@@ -52,132 +76,158 @@ def fake_speech_detector():
         yield
 
 
-def run(audio, transcriber=None, step=1.0):
+def run(audio, whisper, step=1.0):
     """Feed a recording in steps, as if it was spoken; no waiting."""
-    transcriber = transcriber or FakeTranscriber()
     chunks = []
     with patch.object(LiveTranscriber, "_run"):
-        live = LiveTranscriber(transcriber, chunks)
+        live = LiveTranscriber(whisper, chunks)
     size = int(step * RATE)
     for i in range(0, len(audio), size):
         chunks.append(audio[i:i + size].reshape(-1, 1))
         live._transcribe_next_part()
-    return live, transcriber
+    return live
 
 
 class TestParts:
-    @pytest.mark.parametrize("step", [0.3, 1.0, 7.0])
-    def test_every_sample_is_transcribed_exactly_once(self, step):
-        audio = recording(95, pauses=[(10, 11), (24, 25), (30, 31), (52, 53.5), (80, 81)])
-        live, transcriber = run(audio, step=step)
-        text = live.finish(audio)
-        assert len(transcriber.parts) == 4
-        assert np.array_equal(np.concatenate(transcriber.parts), audio)
-        assert text == "part1 part2 part3 part4"
+    PAUSES = [(10, 11), (24, 25), (30, 31), (52, 54), (80, 81), (100, 101)]
 
-    def test_cuts_only_inside_pauses(self):
-        audio = recording(60, pauses=[(24, 25), (50, 51)])
-        live, transcriber = run(audio)
-        live.finish(audio)
-        ends = np.cumsum([len(p) for p in transcriber.parts])[:-1] / RATE
-        assert ends == pytest.approx([24.35, 50.35], abs=0.01)
+    @pytest.mark.parametrize("step", [0.3, 1.0, 7.0])
+    def test_same_text_as_in_one_go(self, step):
+        audio = recording(115, self.PAUSES)
+        whisper = FakeWhisper(ends=[10, 24, 30, 52, 80, 100])
+        live = run(audio, whisper, step)
+        assert len(live.texts) >= 3
+        assert live.finish(audio) == whisper.transcribe(audio)
+
+    def test_a_pause_in_a_sentence_does_not_end_it(self):
+        """It became "the time is being. Spent on", which had to be corrected."""
+        audio = recording(115, self.PAUSES)
+        whisper = FakeWhisper(ends=[10, 52])  # the other pauses: thinking
+        live = run(audio, whisper)
+        assert live.texts
+        assert live.finish(audio) == whisper.transcribe(audio)
+
+    @pytest.mark.parametrize("error", [-3, 3])
+    def test_a_cut_in_the_wrong_place_is_not_used(self, error):
+        """Whisper's times can be off, which would lose or repeat words."""
+        audio = recording(60, [(10, 11), (24, 25)])
+        whisper = FakeWhisper(ends=[10, 24])
+        whisper.pause_error = error
+        live = run(audio, whisper)
+        assert live.texts == []
+        assert live.finish(audio) is None
+
+    def test_a_hesitation_is_not_an_end(self):
+        audio = recording(40, [(10, 11)])
+        whisper = FakeWhisper(ends=[10])
+        real = whisper.transcribe_segments
+
+        def hesitating(audio):
+            segments = real(audio)
+            segments[0].text = segments[0].text.replace(".", "...")
+            return segments
+
+        whisper.transcribe_segments = hesitating
+        assert run(audio, whisper).texts == []
 
     def test_short_recordings_are_left_alone(self):
-        audio = recording(20, pauses=[(9, 11)])
-        live, transcriber = run(audio)
+        audio = recording(24, [(9, 11)])
+        whisper = FakeWhisper(ends=[9])
+        live = run(audio, whisper)
         assert live.finish(audio) is None
-        assert transcriber.parts == []
+        assert whisper.calls == 0
 
-    def test_gaps_between_words_are_not_pauses(self):
-        audio = recording(60, pauses=[(t, t + 0.5) for t in range(1, 60, 2)])
-        live, _ = run(audio)
-        assert live.finish(audio) is None
-
-    @pytest.mark.parametrize("pause", [1, 3, 6, 15, 40])
-    def test_long_pauses_are_used_too(self, pause):
-        """A pause of over 3 seconds used to be missed."""
-        audio = recording(200, pauses=[(t, t + pause) for t in (22, 80, 140)])
-        live, transcriber = run(audio)
-        live.finish(audio)
-        assert len(transcriber.parts) >= 4
-        assert np.array_equal(np.concatenate(transcriber.parts), audio)
+    def test_a_part_ends_only_with_enough_speech_after_it(self):
+        """One last word, transcribed on its own, invites made-up text."""
+        audio = recording(40, [(20, 37)])
+        assert run(audio, FakeWhisper(ends=[20])).texts == []
 
     def test_silence_at_the_start_is_fine(self):
-        transcriber = FakeTranscriber()
-        real = transcriber.transcribe
-        transcriber.transcribe = lambda a: real(a) if a.any() else ""
-        audio = recording(100, pauses=[(0, 45), (70, 71)])
-        live, _ = run(audio, transcriber)
-        assert not live.failed
-        assert live.finish(audio) is not None
-        assert np.concatenate(transcriber.parts)[-1] == audio[-1]
+        audio = recording(120, [(0, 45), (70, 71)])
+        whisper = FakeWhisper(ends=[70])
+        live = run(audio, whisper)
+        assert live.texts
+        assert live.finish(audio) == whisper.transcribe(audio)
 
-    def test_a_short_last_part_is_done_with_the_one_before(self):
-        audio = recording(52, pauses=[(24, 25), (49, 50)])
-        live, transcriber = run(audio)
-        assert len(live.texts) == 2
-        text = live.finish(audio)
-        first, second, last = transcriber.parts
-        assert np.array_equal(np.concatenate([first, last]), audio)
-        assert text == "part1 part3"
+    def test_without_sentence_ends_it_tries_less_and_less(self):
+        """Each try transcribes everything since the last part again."""
+        whisper = FakeWhisper()
+        run(recording(600), whisper)
+        assert whisper.calls <= 13
 
-    def test_one_word_after_a_long_pause_is_not_done_alone(self):
-        audio = recording(59, pauses=[(24, 25), (49, 58)])
-        live, transcriber = run(audio)
-        assert len(live.texts) == 2
-        assert live.finish(audio) == "part1 part3"
-        assert np.array_equal(np.concatenate([transcriber.parts[0], transcriber.parts[2]]), audio)
-
-    def test_only_new_audio_is_searched(self):
-        """Without a pause, searching everything each second gets ever slower."""
-        with patch("faster_whisper.vad.get_speech_timestamps", return_value=[]) as search:
-            run(recording(300))
-        assert max(len(c.args[0]) for c in search.call_args_list) <= 5 * RATE
+    def test_stopping_does_not_wait_for_checks(self):
+        audio = recording(40, [(10, 11)])
+        whisper = FakeWhisper(ends=[10])
+        with patch.object(LiveTranscriber, "_run"):
+            live = LiveTranscriber(whisper, [audio.reshape(-1, 1)])
+        live.cancel()
+        live._transcribe_next_part()
+        assert whisper.calls == 1
 
 
 class TestFallsBackToTheWholeRecording:
-    AUDIO = recording(40, pauses=[(24, 25)])
+    AUDIO = recording(40, [(24, 25)])
 
-    def _start(self, transcriber):
+    def _start(self, whisper):
         with patch.object(LiveTranscriber, "CHECK_EVERY", 0.01):
-            live = LiveTranscriber(transcriber, [self.AUDIO.reshape(-1, 1)])
+            live = LiveTranscriber(whisper, [self.AUDIO.reshape(-1, 1)])
             deadline = time.monotonic() + 3
             while not (live.texts or live.failed) and time.monotonic() < deadline:
                 time.sleep(0.01)
         return live
 
     def test_works_in_the_background(self):
-        live = self._start(FakeTranscriber())
-        assert live.finish(self.AUDIO) == "part1 part2"
+        whisper = FakeWhisper(ends=[24])
+        live = self._start(whisper)
+        assert live.finish(self.AUDIO) == whisper.transcribe(self.AUDIO)
         assert not live._thread.is_alive()
 
     def test_when_a_part_fails(self):
-        transcriber = MagicMock(supports_live=True)
-        transcriber.transcribe.side_effect = RuntimeError("GPU error")
-        assert self._start(transcriber).finish(self.AUDIO) is None
+        whisper = MagicMock(supports_live=True)
+        whisper.transcribe_segments.side_effect = RuntimeError("GPU error")
+        assert self._start(whisper).finish(self.AUDIO) is None
 
-    def test_when_a_part_is_empty(self):
-        transcriber = MagicMock(supports_live=True)
-        transcriber.transcribe.return_value = ""
-        assert self._start(transcriber).finish(self.AUDIO) is None
-
-    def test_when_the_last_part_fails(self):
-        transcriber = MagicMock(supports_live=True)
-        transcriber.transcribe.side_effect = ["part1", RuntimeError("GPU error")]
-        assert self._start(transcriber).finish(self.AUDIO) is None
+    @pytest.mark.parametrize("result", [RuntimeError("GPU error"), [""]])
+    def test_when_the_last_part_fails(self, result):
+        live = self._start(FakeWhisper(ends=[24]))
+        live._stop.set()
+        live._thread.join(2)
+        live.transcriber = MagicMock()
+        live.transcriber.transcribe.side_effect = result
+        assert live.finish(self.AUDIO) is None
 
     def test_when_a_part_hangs(self):
         import threading
 
         release = threading.Event()
-        transcriber = MagicMock(supports_live=True)
-        transcriber.transcribe.side_effect = lambda _audio: release.wait(5)
+        whisper = MagicMock(supports_live=True)
+        whisper.transcribe_segments.side_effect = lambda _audio: release.wait(5) and []
         with patch.object(LiveTranscriber, "CHECK_EVERY", 0.01), \
              patch.object(LiveTranscriber, "FINISH_TIMEOUT", 0.1):
-            live = LiveTranscriber(transcriber, [self.AUDIO.reshape(-1, 1)])
+            live = LiveTranscriber(whisper, [self.AUDIO.reshape(-1, 1)])
             time.sleep(0.1)
             assert live.finish(self.AUDIO) is None
         release.set()
+
+
+class TestPauseAfterASegment:
+    """Whisper only gets the speech; the cut must be in the real recording."""
+
+    #: 0-10 s, 13-20 s and 21-30 s; joined at 10 s and 17 s.
+    SPEECH = [
+        {"start": 0, "end": 10 * RATE},
+        {"start": 13 * RATE, "end": 20 * RATE},
+        {"start": 21 * RATE, "end": 30 * RATE},
+    ]
+
+    @pytest.mark.parametrize("end, pause", [
+        (9.5, 11.5), (10.0, 11.5), (16.5, 20.5), (17.0, 20.5), (13.0, None), (26.0, None),
+    ])
+    def test_finds_the_closest(self, end, pause):
+        from whisper_dictation.gpu_model import _pause_near
+
+        found = _pause_near(int(end * RATE), self.SPEECH)
+        assert found == (None if pause is None else int(pause * RATE))
 
 
 class TestWhereItIsUsed:
@@ -192,14 +242,6 @@ class TestWhereItIsUsed:
         for name, value in change.items():
             setattr(transcriber, name, value)
         assert transcriber.supports_live is expected
-
-
-def test_the_last_part_may_not_silently_come_back_empty():
-    transcriber = FakeTranscriber()
-    audio = recording(40, pauses=[(24, 25)])
-    live, _ = run(audio, transcriber)
-    transcriber.transcribe = lambda _audio: ""
-    assert live.finish(audio) is None
 
 
 class TestInTheApp:

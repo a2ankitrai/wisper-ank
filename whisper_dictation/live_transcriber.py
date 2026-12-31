@@ -3,14 +3,20 @@
 Without it, all the work starts when the recording stops, so the wait grows
 with its length. With it, only the last part is left to do by then.
 
-The recording is only ever cut in the middle of a pause, once at least
-MIN_PART seconds have been spoken. Shorter recordings are not touched, and
-after any problem finish() returns None, so that the caller transcribes the
-whole recording as usual. Nothing that was said depends on this working.
+People also pause in the middle of a sentence, and Whisper ends a sentence
+wherever its audio ends ("the time is being. Spent on"). So the recording is
+never simply cut at a pause: Whisper gets to hear what comes after it, and only
+the text up to a sentence that ended before the last few seconds is kept. As
+Whisper's times are not exact, each cut is checked before it is used.
+
+Short recordings are not touched, and after any problem finish() returns None,
+so that the caller transcribes the whole recording as usual. Nothing that was
+said depends on this working.
 """
 
 from __future__ import annotations
 
+import re
 import sys
 import threading
 
@@ -20,18 +26,19 @@ import numpy as np
 class LiveTranscriber:
     SAMPLE_RATE = 16000
 
-    #: Seconds of audio in a part. Whisper looks at 30 seconds at a time, so
-    #: much shorter parts would cost accuracy and do more work in total.
-    MIN_PART = 20.0
+    #: Seconds of new audio before trying to finish a part. Whisper looks at 30
+    #: seconds at a time, so with much less it knows too little of the context.
+    MIN_PART = 25.0
 
-    #: A silence this long is a pause between phrases, not a gap between words.
-    MIN_PAUSE = 0.7
+    #: Seconds of speech that must follow the end of a part. It shows whether
+    #: the sentence really ended, and leaves enough for the last part: with only
+    #: a word or two to go on, Whisper may make something up.
+    MIN_AFTER = 5.0
 
-    #: A last part with less speech is done together with the part before it:
-    #: with only a word or two to go on, Whisper may make something up.
-    MIN_LAST_PART = 5.0
+    #: Cuts to check before waiting for more audio; each check takes about 1 s.
+    MAX_CHECKS = 3
 
-    #: How often to look for a pause.
+    #: How often to look for new audio.
     CHECK_EVERY = 1.0
 
     #: Longest wait for a part that is still being transcribed on finish().
@@ -42,10 +49,9 @@ class LiveTranscriber:
         self.transcriber = transcriber
         self.chunks = chunks
         self.texts: list[str] = []
-        self.starts: list[int] = []  # first sample of each part in texts
         self.done = 0  # samples already transcribed
         self.failed = False
-        self._searched = 0  # samples already searched for a pause
+        self._next_try = int(self.MIN_PART * self.SAMPLE_RATE)  # recording length
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -63,22 +69,48 @@ class LiveTranscriber:
         # The recorder only appends to the list, so a copy is always consistent.
         chunks = list(self.chunks)
         length = sum(len(c) for c in chunks)
-        start = max(self.done + int(self.MIN_PART * self.SAMPLE_RATE), self._searched)
-        if length < start + self.SAMPLE_RATE:
+        if length < self._next_try:
             return
-        pause = self._find_pause(self._samples(chunks, start, length))
-        if pause is None:
-            # Next time, start a bit earlier: a pause may be only half recorded.
-            self._searched = length - 3 * self.SAMPLE_RATE
-            return
-        cut = start + pause
-        text = self.transcriber.transcribe(self._samples(chunks, self.done, cut))
-        if text:
-            self.texts.append(text)
-            self.starts.append(self.done)
-        elif self._has_speech(self._samples(chunks, self.done, cut)):
-            raise RuntimeError("a part with speech came back empty")
-        self.done = self._searched = cut
+        audio = self._samples(chunks, self.done, length)
+        segments = self.transcriber.transcribe_segments(audio)
+        count = self._finished(segments, audio)
+        if count:
+            self.texts.append(" ".join(s.text.strip() for s in segments[:count]))
+            self.done += segments[count - 1].pause_after
+            self._next_try = max(
+                self.done + int(self.MIN_PART * self.SAMPLE_RATE),
+                length + int(self.MIN_AFTER * self.SAMPLE_RATE),
+            )
+        else:
+            # Wait longer each time: all of this audio is transcribed again.
+            self._next_try = length + max(int(self.MIN_AFTER * self.SAMPLE_RATE), len(audio) // 3)
+
+    def _finished(self, segments: list, audio: np.ndarray) -> int:
+        """How many segments, from the first, are finished and safe to cut after."""
+        checks = 0
+        for count in range(len(segments) - 1, 0, -1):
+            segment = segments[count - 1]
+            text = segment.text.strip()
+            if (
+                segment.pause_after is None
+                or not text.endswith((".", "?", "!"))
+                or text.endswith("..")  # "...": hesitating, not finished
+                or self._speech_seconds(audio[segment.pause_after:]) < self.MIN_AFTER
+            ):
+                continue
+            if checks == self.MAX_CHECKS or self._stop.is_set():
+                return 0
+            checks += 1
+            # With a word too many or too few after the cut, these differ.
+            after = self.transcriber.transcribe(audio[segment.pause_after:])
+            expected = " ".join(s.text for s in segments[count:])
+            if self._first_words(after) == self._first_words(expected):
+                return count
+        return 0
+
+    @staticmethod
+    def _first_words(text: str) -> list[str]:
+        return re.findall(r"\w+", text.lower())[:3]
 
     @staticmethod
     def _samples(chunks: list[np.ndarray], start: int, end: int) -> np.ndarray:
@@ -94,39 +126,11 @@ class LiveTranscriber:
             position += len(chunk)
         return np.concatenate(needed, axis=0).flatten()
 
-    def _find_pause(self, audio: np.ndarray) -> int | None:
-        """A sample inside the first pause, even if it is still going on."""
+    def _speech_seconds(self, audio: np.ndarray) -> float:
         from faster_whisper.vad import get_speech_timestamps
 
-        pause = int(self.MIN_PAUSE * self.SAMPLE_RATE)
-        speech = get_speech_timestamps(
-            audio, min_silence_duration_ms=int(self.MIN_PAUSE * 1000), speech_pad_ms=100
-        )
-        silence_from = 0
-        for part in [*speech, {"start": len(audio), "end": len(audio)}]:
-            if part["start"] - silence_from >= pause:
-                return silence_from + pause // 2
-            silence_from = part["end"]
-        return None
-
-    @staticmethod
-    def _has_speech(audio: np.ndarray) -> bool:
-        from faster_whisper.vad import get_speech_timestamps
-
-        return bool(get_speech_timestamps(audio, min_silence_duration_ms=500))
-
-    def _too_little_speech(self, audio: np.ndarray) -> bool:
-        """Whether a last part has some speech, but too little to do on its own.
-
-        Counts only speech: one word after a long pause is still one word.
-        """
-        from faster_whisper.vad import get_speech_timestamps
-
-        minimum = self.MIN_LAST_PART * self.SAMPLE_RATE
-        if len(audio) < minimum:
-            return True
-        speech = get_speech_timestamps(audio, min_silence_duration_ms=500)
-        return 0 < sum(s["end"] - s["start"] for s in speech) < minimum
+        speech = get_speech_timestamps(audio, min_silence_duration_ms=500, speech_pad_ms=0)
+        return sum(s["end"] - s["start"] for s in speech) / self.SAMPLE_RATE
 
     def cancel(self) -> None:
         """Stop looking for parts to transcribe."""
@@ -139,14 +143,10 @@ class LiveTranscriber:
         if self._thread.is_alive() or self.failed or not self.texts:
             return None
         try:
-            if self._too_little_speech(audio[self.done:]):
-                self.done = self.starts.pop()
-                self.texts.pop()
-            rest = audio[self.done:]
-            last = self.transcriber.transcribe(rest)
-            if not last and self._has_speech(rest):
-                return None
+            last = self.transcriber.transcribe(audio[self.done:])
         except Exception as e:
             print(f"⚠️  Last part failed, transcribing everything again: {e}", file=sys.stderr)
             return None
-        return " ".join(t for t in (*self.texts, last) if t)
+        if not last:  # there is speech in it, see MIN_AFTER
+            return None
+        return " ".join([*self.texts, last])
