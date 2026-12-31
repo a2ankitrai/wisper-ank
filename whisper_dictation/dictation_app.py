@@ -49,7 +49,7 @@ LOG_TEXT = os.environ.get("WISPERANK_LOG_TEXT") == "1"
 SECURE_INPUT_SECONDS = 3
 
 #: Seconds between permission checks: often while the user is setting them up.
-PERMISSION_CHECK_SECONDS = 30
+PERMISSION_CHECK_SECONDS = 5
 PERMISSION_CHECK_SECONDS_MISSING = 2
 
 #: The main thread should run poll_health() twice a second. Silence for this
@@ -375,6 +375,8 @@ class DictationApp:
                 with self.lock:
                     self.is_recording = False
             finally:
+                # Keeping these until the next command would keep the models too.
+                live = audio = None
                 self.command_started_at = None
                 self.commands.task_done()
 
@@ -422,6 +424,7 @@ class DictationApp:
             except Exception as e:
                 print(f"❌ Error: {e}", file=sys.stderr)
             finally:
+                recording = None  # else it keeps the models until the next one
                 with self.lock:
                     self.models_used_at = time.monotonic()
                     self.pending -= 1
@@ -782,7 +785,12 @@ class DictationApp:
                 # Apply text processing pipeline
                 processed = text
                 for processor in self.processors:
-                    new_text = processor.process(processed)
+                    try:
+                        new_text = processor.process(processed)
+                    except Exception as e:
+                        # Better typed without this step than lost.
+                        print(f"⚠️  {type(processor).__name__} skipped: {e}", file=sys.stderr)
+                        continue
                     if new_text != processed:
                         processor_name = type(processor).__name__
                         print(f"✨ {processor_name}: {_describe(new_text)}")
@@ -837,9 +845,12 @@ class DictationApp:
                 )
             return
         if transcriber is self.transcriber:
+            # Downloading can take longer than MODEL_IDLE_SECONDS.
+            self.models_used_at = time.monotonic()
             self.model_status = "ready"
             self.problem = None
         self._warm_up_grammar()
+        self.models_used_at = time.monotonic()
 
     def _warm_up_grammar(self) -> None:
         """Load the grammar checker now rather than during the first dictation."""
@@ -1086,6 +1097,7 @@ class DictationApp:
 
         if self.listener.ensure_tap_enabled():
             print("⚠️  Event tap was disabled by macOS, re-enabled it")
+            self._permissions_checked_at = 0.0  # a permission may be gone: look now
 
         self._resync_modifiers()
         self._check_permissions()

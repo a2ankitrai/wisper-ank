@@ -35,6 +35,11 @@ class AudioRecorder:
         self.idle_release = idle_release
         self.recording = False
         self.heard_sound = False  # anything at all, since recording started
+        self._silent_samples = 0  # received before heard_sound, since (re)opening
+        self._reopened = False  # during this recording
+        # Some microphones send zeros until somebody speaks (noise gates, virtual
+        # and muted ones). Reopening those doesn't help, and loses speech.
+        self._sends_zeros = False
         self._opened = 0  # streams opened so far; only the last one may record
         self.audio_chunks: list[np.ndarray] = []
         self.stream = None
@@ -54,8 +59,11 @@ class AudioRecorder:
         chunks = self.audio_chunks
         if self.recording:
             chunks.append(indata.copy())
-            if not self.heard_sound and np.abs(indata).max() > self.SILENCE_LEVEL:
-                self.heard_sound = True
+            if not self.heard_sound:
+                if np.abs(indata).max() > self.SILENCE_LEVEL:
+                    self.heard_sound = True
+                else:
+                    self._silent_samples += len(indata)
 
     def _ensure_stream(self):
         """Open the shared input stream, or replace it if it died."""
@@ -83,10 +91,18 @@ class AudioRecorder:
 
     @property
     def silent_seconds(self) -> float:
-        """Seconds of audio in this recording if all of it is zeros, else 0."""
-        if not self.recording or self.heard_sound:
+        """Seconds of zeros received, if the microphone seems to be dead, else 0."""
+        if not self.recording or self.heard_sound or self._sends_zeros:
             return 0.0
-        return sum(len(c) for c in list(self.audio_chunks)) / self.sample_rate
+        return self._silent_samples / self.sample_rate
+
+    def _learn_from_silence(self) -> None:
+        """Remember if reopening the microphone was no use (see _sends_zeros)."""
+        if self._silent_samples > self.sample_rate / 2:
+            if self._reopened:
+                self._sends_zeros = True
+        elif self.heard_sound:
+            self._sends_zeros = False
 
     def _open_stream(self):
         self._opened += 1
@@ -149,6 +165,8 @@ class AudioRecorder:
             self._cancel_idle_timer()
             self.audio_chunks = []
             self.heard_sound = False
+            self._silent_samples = 0
+            self._reopened = False
             self.recording = True
 
         try:
@@ -170,6 +188,8 @@ class AudioRecorder:
         if stream is not None:
             self._close_stream(stream)
         self._reset_portaudio()
+        self._silent_samples = 0
+        self._reopened = True
         try:
             self._ensure_stream()
         except Exception:
@@ -183,6 +203,8 @@ class AudioRecorder:
         The stream stays open for a while; see the class docstring.
         """
         with self.lock:
+            if self.recording:
+                self._learn_from_silence()
             self.recording = False
             chunks, self.audio_chunks = self.audio_chunks, []
             self._schedule_idle_release()

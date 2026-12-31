@@ -1207,3 +1207,23 @@ class TestDictationAppKeyComboHotkey:
         assert app.is_recording is True
         app._on_press(self._d())
         assert app.is_recording is False
+
+
+def test_a_failing_clean_up_step_does_not_lose_the_dictation():
+    """LanguageTool restarts after idle time, which can fail on a busy Mac."""
+    from whisper_dictation.config import DictationConfig
+    from whisper_dictation.dictation_app import DictationApp
+
+    with patch("whisper_dictation.dictation_app.AudioFeedback"), \
+         patch("whisper_dictation.dictation_app.TextTyper"), \
+         patch("whisper_dictation.dictation_app.Transcriber"), \
+         patch("whisper_dictation.dictation_app.AudioRecorder"):
+        app = DictationApp(config=DictationConfig())
+    broken, working = MagicMock(), MagicMock()
+    broken.process.side_effect = RuntimeError("the server didn't start")
+    working.process.side_effect = str.upper
+    app.processors = [broken, working]
+    app.transcriber.transcribe.return_value = "hello"
+    app._process_recording(np.zeros(16000, dtype=np.float32))
+    app.typer.type_text.assert_called_once_with("HELLO ")
+    assert list(app.history) == ["HELLO"]

@@ -2,6 +2,9 @@
 
 from pathlib import Path
 import sys
+from unittest.mock import patch
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -154,3 +157,18 @@ class TestHotkeyIntercept:
         intercept = make_hotkey_intercept(lambda: (({"cmd", "shift"}, None),))
         with self._event(0, MODIFIER_FLAG_MASKS["cmd"] | MODIFIER_FLAG_MASKS["shift"]):
             assert intercept(kCGEventKeyDown, "ev") == "ev"
+
+
+@pytest.mark.parametrize("extra", [("refcon",), ("refcon", False)])
+def test_listener_works_with_older_pynput(extra):
+    """pynput 1.8 added an argument; without it every key press failed."""
+    from pynput import keyboard
+
+    from whisper_dictation.keyboard import OWN_EVENT, _resilient_listener_class
+
+    listener = _resilient_listener_class().__new__(_resilient_listener_class())
+    with patch.object(keyboard.Listener, "_handle_message") as handle, \
+         patch("whisper_dictation.keyboard.CGEventGetIntegerValueField", side_effect=[0, OWN_EVENT]):
+        listener._handle_message("proxy", 10, "event", *extra)
+        listener._handle_message("proxy", 10, "event", *extra)  # typed by us
+    handle.assert_called_once_with("proxy", 10, "event", *extra)

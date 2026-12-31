@@ -188,12 +188,12 @@ def _resilient_listener_class():
                 self._event_tap = super()._create_event_tap()
                 return self._event_tap
 
-            def _handle_message(self, proxy, event_type, event, refcon, injected):
+            def _handle_message(self, proxy, event_type, event, *args):
                 # Text we type ourselves is not a hotkey press: a "v" typed
                 # while Cmd+Shift is still held would replay forever.
                 if CGEventGetIntegerValueField(event, kCGEventSourceUserData) == OWN_EVENT:
                     return
-                super()._handle_message(proxy, event_type, event, refcon, injected)
+                super()._handle_message(proxy, event_type, event, *args)
 
             def ensure_tap_enabled(self) -> bool:
                 """Re-enable the tap if macOS disabled it. True if it was dead."""

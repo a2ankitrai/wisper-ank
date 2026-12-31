@@ -32,6 +32,7 @@ class Transcriber:
         self.multilingual = multilingual
         self.hotwords = hotwords or []
         self._load_lock = threading.Lock()
+        self._on_disk = False  # the CPU model was loaded before
         if load:
             self.load()
 
@@ -56,7 +57,13 @@ class Transcriber:
                 except Exception as e:
                     print(f"⚠️  Can't use the GPU, using the CPU instead: {e}", file=sys.stderr)
             print(f"⏳ Loading Faster-Whisper model '{self.model_size}'...")
-            self.model = WhisperModel(self.model_size, device="cpu", compute_type="int8")
+            # Going online for a newer version is fine once, but not each time the
+            # model comes back after an idle release, while the user is waiting.
+            on_disk, self._on_disk = self._on_disk, False  # if this fails, go online next time
+            self.model = WhisperModel(
+                self.model_size, device="cpu", compute_type="int8", local_files_only=on_disk
+            )
+            self._on_disk = True
             print("✅ Model loaded!")
 
     def unload(self) -> None:
