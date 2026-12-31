@@ -22,6 +22,7 @@ from Quartz import (
     CGEventTapIsEnabled,
     kCGEventKeyDown,
     kCGEventKeyUp,
+    kCGEventSourceUserData,
     kCGKeyboardEventKeycode,
     kCGEventSourceStateCombinedSessionState,
     kCGEventFlagMaskAlternate,
@@ -33,6 +34,9 @@ from Quartz import (
 # Not exposed by pyobjc; Carbon has no Python binding for this check.
 _carbon = ctypes.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")
 _carbon.IsSecureEventInputEnabled.restype = ctypes.c_bool
+
+#: Marks the key events TextTyper sends (an arbitrary number).
+OWN_EVENT = 0x57A2D1C7
 
 #: Live modifier flag masks, used to re-synchronise our key state with the OS.
 MODIFIER_FLAG_MASKS = {
@@ -183,6 +187,13 @@ def _resilient_listener_class():
             def _create_event_tap(self):
                 self._event_tap = super()._create_event_tap()
                 return self._event_tap
+
+            def _handle_message(self, proxy, event_type, event, refcon, injected):
+                # Text we type ourselves is not a hotkey press: a "v" typed
+                # while Cmd+Shift is still held would replay forever.
+                if CGEventGetIntegerValueField(event, kCGEventSourceUserData) == OWN_EVENT:
+                    return
+                super()._handle_message(proxy, event_type, event, refcon, injected)
 
             def ensure_tap_enabled(self) -> bool:
                 """Re-enable the tap if macOS disabled it. True if it was dead."""

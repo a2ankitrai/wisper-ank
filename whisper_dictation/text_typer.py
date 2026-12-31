@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import time
+from typing import Iterator
 
 from ApplicationServices import (
     AXIsProcessTrusted,
@@ -16,9 +18,13 @@ from Quartz import (
     kCGHIDEventTap,
     CGEventSourceCreate,
     CGEventSetFlags,
+    CGEventSetIntegerValueField,
     kCGEventSourceStateHIDSystemState,
+    kCGEventSourceUserData,
 )
 from Quartz.CoreGraphics import CGEventKeyboardSetUnicodeString
+
+from .keyboard import OWN_EVENT
 
 # Not exposed by pyobjc; Carbon has no Python binding for this check.
 _carbon = ctypes.CDLL(
@@ -71,20 +77,26 @@ def _frontmost_app_name() -> str:
         return "unknown"
 
 
+def _utf16_length(text: str) -> int:
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
 class TextTyper:
     """Types text into the currently focused application using macOS CGEvents."""
 
-    #: How often (in characters) to check that focus hasn't moved.
-    FOCUS_CHECK_EVERY = 10
+    #: Characters sent per key event. macOS drops anything past 20.
+    CHUNK = 20
 
     def __init__(self, prompt: bool = False):
         self.source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState)
         self.focus_guard = True
+        # For the rare app that only reads the first character of each event.
+        self.chunk = 1 if os.environ.get("WISPERANK_SLOW_TYPING") == "1" else self.CHUNK
         if prompt:
             _ensure_accessibility_permission()
 
     def type_text(self, text: str) -> bool:
-        """Type text character by character into the focused app.
+        """Type text into the focused app, a few characters per key event.
 
         Returns False if typing stopped early because the user switched to
         another app mid-way (the rest would have landed in the wrong place).
@@ -109,21 +121,38 @@ class TextTyper:
             )
 
         target = _frontmost_pid() if self.focus_guard else None
-        for i, char in enumerate(text):
-            if (
-                target is not None
-                and i
-                and i % self.FOCUS_CHECK_EVERY == 0
-                and _frontmost_pid() != target
-            ):
+        for i, chunk in enumerate(self._chunks(text)):
+            if i and target is not None and _frontmost_pid() != target:
                 print("⚠️  Focus moved to another app; stopped typing")
                 return False
-            self._type_char(char)
+            self._type_chunk(chunk)
             time.sleep(0.008)  # Small delay for reliability
         return True
 
-    def _type_char(self, char: str):
-        """Type a single Unicode character."""
+    def _chunks(self, text: str) -> Iterator[str]:
+        """Split text into pieces that fit one key event.
+
+        Line breaks and tabs get an event of their own, as when pressed on a
+        keyboard. Emoji count double (macOS counts UTF-16 units) and are
+        never cut in half.
+        """
+        chunk, size = "", 0
+        for char in text:
+            width = _utf16_length(char)
+            alone = char in "\n\r\t"
+            if chunk and (alone or size + width > self.chunk):
+                yield chunk
+                chunk, size = "", 0
+            if alone:
+                yield char
+            else:
+                chunk += char
+                size += width
+        if chunk:
+            yield chunk
+
+    def _type_chunk(self, chunk: str):
+        """Send one key press that types the whole chunk."""
         event_down = CGEventCreateKeyboardEvent(self.source, 0, True)
         event_up = CGEventCreateKeyboardEvent(self.source, 0, False)
 
@@ -134,8 +163,13 @@ class TextTyper:
         CGEventSetFlags(event_down, 0)
         CGEventSetFlags(event_up, 0)
 
-        CGEventKeyboardSetUnicodeString(event_down, len(char), char)
-        CGEventKeyboardSetUnicodeString(event_up, len(char), char)
+        # Our own hotkey listener sees these events too, and must ignore them.
+        CGEventSetIntegerValueField(event_down, kCGEventSourceUserData, OWN_EVENT)
+        CGEventSetIntegerValueField(event_up, kCGEventSourceUserData, OWN_EVENT)
+
+        length = _utf16_length(chunk)
+        CGEventKeyboardSetUnicodeString(event_down, length, chunk)
+        CGEventKeyboardSetUnicodeString(event_up, length, chunk)
 
         CGEventPost(kCGHIDEventTap, event_down)
         CGEventPost(kCGHIDEventTap, event_up)

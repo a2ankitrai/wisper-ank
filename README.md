@@ -163,9 +163,9 @@ on an M4 Pro with the `small` model and Gramformer:
 
 | You speak for | Transcribe | Grammar | Type it out | Total wait |
 |---|---|---|---|---|
-| 1 minute | 2 s | 2 s | 10 s | about 15 s |
-| 3 minutes | 6 s | 7 s | 29 s | about 45 s |
-| 10 minutes (estimated) | 30 s | 25 s | 1.5 min | about 2.5 min |
+| 1 minute | 2 s | 2 s | 1 s | about 5 s |
+| 3 minutes | 6 s | 7 s | 2 s | about 15 s |
+| 10 minutes (estimated) | 30 s | 25 s | 5 s | about 1 min |
 
 Nothing is typed until you stop, so you can switch between apps while you speak. Go to the
 app you want the text in before you stop. Grammar correction runs on the CPU, so it takes
@@ -355,6 +355,11 @@ Python don't affect WisperAnk.)
 The Python it was installed with was removed (for example `brew uninstall`, or a switch to a
 new Python version). Run the [install line](#install) again.
 
+#### Only some letters arrive in one app
+WisperAnk types up to 20 characters per key press, which a few apps (some remote desktops and
+games) may not understand. To type one character at a time, start it with
+`WISPERANK_SLOW_TYPING=1 ./start_dictation.sh` from the install folder.
+
 #### Transcription is slow
 Choose a smaller model in Settings. On Apple Silicon, make sure Terminal isn't running under
 Rosetta when you install (`uname -m` should print `arm64`).
@@ -431,7 +436,7 @@ rm -rf ~/.cache/huggingface/hub/models--Systran--faster-whisper-*
    short piece of text in one go. The model runs compressed (8-bit) in a small helper
    process, which stops when WisperAnk is idle so that macOS gets all its memory back.
 5. **Typing.** The result is typed into the focused app with macOS keyboard events
-   (`CGEvent`). Typing stops if you switch to another app partway through.
+   (`CGEvent`), 20 characters at a time. Typing stops if you switch to another app partway through.
 
 **The app and macOS permissions.** macOS grants Microphone, Input Monitoring and
 Accessibility to a specific app. `build_app.sh` builds `WisperAnk.app` around a small
