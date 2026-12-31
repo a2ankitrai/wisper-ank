@@ -26,10 +26,15 @@ class AudioRecorder:
 
     IDLE_RELEASE_SECONDS = 120.0
 
+    #: A working microphone always picks up some noise. Below this level the
+    #: stream is dead: it sometimes delivers only zeros (seen with a USB webcam).
+    SILENCE_LEVEL = 1e-4
+
     def __init__(self, sample_rate: int = 16000, idle_release: float | None = IDLE_RELEASE_SECONDS):
         self.sample_rate = sample_rate
         self.idle_release = idle_release
         self.recording = False
+        self.heard_sound = False  # anything at all, since recording started
         self.audio_chunks: list[np.ndarray] = []
         self.stream = None
         self.lock = threading.Lock()
@@ -48,6 +53,8 @@ class AudioRecorder:
         chunks = self.audio_chunks
         if self.recording:
             chunks.append(indata.copy())
+            if not self.heard_sound and np.abs(indata).max() > self.SILENCE_LEVEL:
+                self.heard_sound = True
 
     def _ensure_stream(self):
         """Open the shared input stream, or replace it if it died."""
@@ -125,8 +132,28 @@ class AudioRecorder:
         with self.lock:
             self._cancel_idle_timer()
             self.audio_chunks = []
+            self.heard_sound = False
             self.recording = True
 
+        try:
+            self._ensure_stream()
+        except Exception:
+            with self.lock:
+                self.recording = False
+            raise
+
+    def reopen_if_silent(self) -> None:
+        """Reopen the microphone if this recording is getting only zeros.
+
+        Call from the thread that starts and stops recordings.
+        """
+        if not self.recording or self.heard_sound:
+            return
+        print("⚠️  The microphone delivers only silence, reopening it", file=sys.stderr)
+        stream, self.stream = self.stream, None
+        if stream is not None:
+            self._close_stream(stream)
+        self._reset_portaudio()
         try:
             self._ensure_stream()
         except Exception:

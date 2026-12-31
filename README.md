@@ -425,7 +425,8 @@ rm -rf ~/.cache/huggingface/hub/models--Systran--faster-whisper-*
 2. **Recording.** `sounddevice` captures 16 kHz mono audio. The microphone opens on
    the first dictation and stays open so the next one starts instantly. It is
    released 2 minutes after the last dictation, which turns off macOS's orange
-   microphone dot.
+   microphone dot. If the microphone delivers only silence, it is reopened while you
+   speak.
 3. **Transcription.** `whisper.cpp` turns the audio into text on the Mac's GPU. If the
    GPU can't be used, `faster-whisper` does it on the CPU (`WISPERANK_CPU=1` forces this). The
    model loads in the background at startup; the first run downloads it. After 10 minutes

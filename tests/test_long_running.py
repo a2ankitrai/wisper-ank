@@ -329,3 +329,53 @@ class TestLogTimestamps:
         monkeypatch.setattr(sys, "stderr", terminal)
         log_format.install()
         assert sys.stdout is terminal
+
+
+class TestSilentMicrophone:
+    """The stream sometimes delivered only zeros, losing the whole dictation."""
+
+    def _recorder(self, sd):
+        self.streams = [MagicMock(active=True), MagicMock(active=True)]
+        sd.InputStream.side_effect = self.streams
+        recorder = AudioRecorder()
+        recorder.start()
+        return recorder
+
+    @staticmethod
+    def _deliver(recorder, level):
+        recorder._audio_callback(np.full((512, 1), level, dtype=np.float32), 512, None, None)
+
+    @patch("whisper_dictation.audio_recorder.sd")
+    def test_reopens_and_keeps_recording(self, sd):
+        recorder = self._recorder(sd)
+        self._deliver(recorder, 0.0)
+        recorder.reopen_if_silent()
+        self.streams[0].close.assert_called_once()
+        assert recorder.stream is self.streams[1]
+        self._deliver(recorder, 0.1)
+        assert recorder.stop().max() == pytest.approx(0.1)
+
+    @patch("whisper_dictation.audio_recorder.sd")
+    def test_a_quiet_room_is_not_a_dead_microphone(self, sd):
+        recorder = self._recorder(sd)
+        self._deliver(recorder, 0.004)  # the quietest seen from a working one
+        recorder.reopen_if_silent()
+        assert recorder.stream is self.streams[0]
+
+    @patch("whisper_dictation.audio_recorder.sd")
+    def test_does_nothing_once_the_recording_has_stopped(self, sd):
+        recorder = self._recorder(sd)
+        recorder.stop()
+        recorder.reopen_if_silent()
+        assert recorder.stream is self.streams[0]
+        recorder.close()
+
+    def test_checked_once_per_recording(self):
+        app = make_app()
+        with app.lock:
+            app._start_recording()
+        app._check_microphone()  # too early
+        app.recording_started_at -= 2
+        app._check_microphone()
+        app._check_microphone()
+        assert list(app.commands.queue) == ["start", "check_microphone"]

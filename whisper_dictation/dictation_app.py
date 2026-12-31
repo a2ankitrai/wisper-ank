@@ -100,6 +100,9 @@ class DictationApp:
     #: dictation, which looks like the app has stopped working.
     MAX_TOGGLE_SECONDS = 10 * 60
 
+    #: If a recording has only zeros after this long, reopen the microphone.
+    SILENT_MICROPHONE_SECONDS = 1.5
+
     #: After this long without dictating, the models are freed (they hold
     #: about 1 GB) and loaded again when the next recording starts.
     MODEL_IDLE_SECONDS = 10 * 60
@@ -137,6 +140,7 @@ class DictationApp:
         # State
         self.is_recording = False
         self.recording_started_at = 0.0
+        self._microphone_checked = False  # during this recording
         self.running = True
         self.pressed_modifiers: set[str] = set()
         self.hotkey = config.hotkey
@@ -351,6 +355,8 @@ class DictationApp:
                     # never delay the next recording.
                     audio = self.recorder.stop()
                     self._spawn_processing(audio, type_result=command == "stop")
+                elif command == "check_microphone":
+                    self.recorder.reopen_if_silent()
                 elif command == "replay":
                     self._replay_last()
             except Exception as e:
@@ -421,6 +427,7 @@ class DictationApp:
         """Flag recording as active and queue the actual work. Caller holds lock."""
         self.is_recording = True
         self.recording_started_at = self.models_used_at = time.monotonic()
+        self._microphone_checked = False
         if self.models_released:
             # Load while the user speaks, so there is little or no extra wait.
             self.models_released = False
@@ -433,6 +440,17 @@ class DictationApp:
         self.is_recording = False
         self.models_used_at = time.monotonic()
         self.commands.put("stop")
+
+    def _check_microphone(self):
+        """Once per recording, make sure that the microphone delivers sound."""
+        with self.lock:
+            if (
+                self.is_recording
+                and not self._microphone_checked
+                and time.monotonic() - self.recording_started_at > self.SILENT_MICROPHONE_SECONDS
+            ):
+                self._microphone_checked = True
+                self.commands.put("check_microphone")
 
     def _check_recording_length(self):
         """Finish a toggle recording that was probably left on by accident."""
@@ -1018,6 +1036,7 @@ class DictationApp:
         """
         self._polled_at = time.monotonic()
         self._check_recording_length()
+        self._check_microphone()
         self._release_idle_models()
 
         if not self.listener.running:
