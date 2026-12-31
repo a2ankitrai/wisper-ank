@@ -171,6 +171,9 @@ Nothing is typed until you stop, so you can switch between apps while you speak.
 app you want the text in before you stop. Grammar correction runs on the CPU, so it takes
 longer while other apps keep the Mac busy.
 
+After 10 minutes without dictating, WisperAnk frees the memory its models use (about 1 GB
+with the largest ones). They load again while you speak your next dictation.
+
 - **Up to about a minute** at a time feels quick. Past three minutes the wait is noticeable.
 - **In toggle mode, 10 minutes is the limit.** Recording then stops with the usual *pop*, and
   anything you say after it isn't recorded. The text is kept, not typed: press the replay
@@ -283,7 +286,8 @@ brew install openjdk
 ```
 
 **Grammar correction: Gramformer** (AI-based; ~2 GB including PyTorch and its model; adds
-about half a second per dictation, and the first use downloads the model):
+about half a second per dictation. The first use downloads the model and compresses it to
+~220 MB, which makes it 2–4 times faster and keeps PyTorch out of memory):
 
 ```bash
 ~/.wisperank/venv/bin/pip install torch git+https://github.com/PrithivirajDamodaran/Gramformer.git
@@ -419,11 +423,13 @@ rm -rf ~/.cache/huggingface/hub/models--Systran--faster-whisper-*
    microphone dot.
 3. **Transcription.** `whisper.cpp` turns the audio into text on the Mac's GPU. If the
    GPU can't be used, `faster-whisper` does it on the CPU (`WISPERANK_CPU=1` forces this). The
-   model loads in the background at startup; the first run downloads it.
+   model loads in the background at startup; the first run downloads it. After 10 minutes
+   without dictating it is freed, and loaded again when the next recording starts.
 4. **Clean-up.** The text passes through processors, in order: personal dictionary,
    filler removal, snippets, grammar (optional) and translation (optional).
    Gramformer corrects one sentence at a time, because its model can only write a
-   short piece of text in one go.
+   short piece of text in one go. The model runs compressed (8-bit) in a small helper
+   process, which stops when WisperAnk is idle so that macOS gets all its memory back.
 5. **Typing.** The result is typed into the focused app with macOS keyboard events
    (`CGEvent`). Typing stops if you switch to another app partway through.
 
@@ -463,6 +469,7 @@ whisper_dictation/
 ├── gpu_model.py           whisper.cpp on the GPU
 ├── text_processors.py     dictionary, filler removal, snippets
 ├── grammar_corrector.py   LanguageTool / Gramformer
+├── grammar_worker.py      runs the compressed Gramformer model in a helper process
 ├── translator.py          Argos Translate
 ├── text_typer.py          types text via CGEvents
 └── app_identity.py        Dock name, icon and menu

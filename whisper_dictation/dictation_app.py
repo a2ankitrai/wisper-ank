@@ -88,6 +88,10 @@ class DictationApp:
     #: dictation, which looks like the app has stopped working.
     MAX_TOGGLE_SECONDS = 10 * 60
 
+    #: After this long without dictating, the models are freed (they hold
+    #: about 1 GB) and loaded again when the next recording starts.
+    MODEL_IDLE_SECONDS = 10 * 60
+
     def __init__(
         self,
         model_size: str = "base",
@@ -161,6 +165,9 @@ class DictationApp:
         self.processor: threading.Thread | None = None
         self.pending = 0  # recordings queued or being transcribed
 
+        self.models_used_at = time.monotonic()
+        self.models_released = False  # freed after idle time
+
         # User-facing state for the menu bar (see status()).
         self.model_status = "loading"  # "loading" | "ready" | "error"
         self.problem: str | None = None  # persists until resolved
@@ -197,6 +204,8 @@ class DictationApp:
             and current.multilingual == config.multilingual  # picks the engine
         ):
             loaded_model = current.model
+            if self.models_released:
+                load_model = False  # the next recording loads it
 
         transcriber = Transcriber(
             model_size=config.model_size,
@@ -285,7 +294,10 @@ class DictationApp:
             for field in self._PIPELINE_FIELDS
         ):
             self._build_pipeline(new_config)
-            self._warm_up_grammar()
+            if self.transcriber.loaded:
+                self.models_released = False
+                self.models_used_at = time.monotonic()
+                self._warm_up_grammar()
 
         with self.lock:
             self.hotkey = new_config.hotkey
@@ -359,6 +371,7 @@ class DictationApp:
                 print(f"❌ Error: {e}", file=sys.stderr)
             finally:
                 with self.lock:
+                    self.models_used_at = time.monotonic()
                     self.pending -= 1
                 self.audio_queue.task_done()
 
@@ -371,13 +384,18 @@ class DictationApp:
     def _start_recording(self):
         """Flag recording as active and queue the actual work. Caller holds lock."""
         self.is_recording = True
-        self.recording_started_at = time.monotonic()
+        self.recording_started_at = self.models_used_at = time.monotonic()
+        if self.models_released:
+            # Load while the user speaks, so there is little or no extra wait.
+            self.models_released = False
+            threading.Thread(target=self._load_model, daemon=True).start()
         print("🎤 Recording... (release to transcribe)")
         self.commands.put("start")
 
     def _stop_recording(self):
         """Flag recording as finished and queue the actual work. Caller holds lock."""
         self.is_recording = False
+        self.models_used_at = time.monotonic()
         self.commands.put("stop")
 
     def _check_recording_length(self):
@@ -390,8 +408,26 @@ class DictationApp:
             ):
                 return
             self.is_recording = False
+            self.models_used_at = time.monotonic()
             self.commands.put("stop_forgotten")
         print(f"⚠️  Recording reached {self.MAX_TOGGLE_SECONDS // 60} minutes, stopping it")
+
+    def _release_idle_models(self):
+        """Free the models' memory when nobody has dictated for a while."""
+        with self.lock:
+            if (
+                self.models_released
+                or self.is_recording
+                or self.pending
+                or self.model_status != "ready"
+                or time.monotonic() - self.models_used_at < self.MODEL_IDLE_SECONDS
+            ):
+                return
+            self.models_released = True
+            self.transcriber.unload()
+        if self.grammar_corrector is not None:
+            self.grammar_corrector.unload()
+        print("💤 Models released after idle time")
 
     @staticmethod
     def _remove_stale_recordings():
@@ -672,6 +708,7 @@ class DictationApp:
                     self._show_notice("Only filler words were heard, so nothing was typed.")
                     return
                 self.history.append(processed)
+                print(f"✅ Text ready {time.monotonic() - started:.1f}s after recording stopped")
                 if not type_result:
                     replay = format_hotkey(*self.replay_hotkey)
                     self._show_notice(
@@ -704,7 +741,8 @@ class DictationApp:
         """Load the speech model in the background (first run downloads it)."""
         transcriber = self.transcriber
         try:
-            transcriber.load()
+            with _full_speed("Loading speech model"):
+                transcriber.load()
         except Exception as e:
             print(f"❌ Could not load the speech model: {e}", file=sys.stderr)
             if transcriber is self.transcriber:
@@ -918,6 +956,7 @@ class DictationApp:
         they are mutually exclusive main-thread owners.
         """
         self._check_recording_length()
+        self._release_idle_models()
 
         if not self.listener.running:
             # The listener thread died (permissions revoked, tap creation

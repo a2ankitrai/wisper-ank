@@ -169,3 +169,87 @@ class TestRestart:
         old.wait()
         assert new.wait(timeout=5) == 0
         assert out.exists()
+
+
+class TestIdleModelRelease:
+    """The speech and grammar models used to hold over 1 GB all day."""
+
+    def _app(self, idle_for):
+        app = make_app(grammar_engine="gramformer")
+        app.model_status = "ready"
+        app.grammar_corrector = MagicMock()
+        app.models_used_at = time.monotonic() - idle_for
+        return app
+
+    def test_released_after_idle_time(self):
+        app = self._app(DictationApp.MODEL_IDLE_SECONDS + 1)
+        app._release_idle_models()
+        app.transcriber.unload.assert_called_once()
+        app.grammar_corrector.unload.assert_called_once()
+        app._release_idle_models()  # only once, not on every poll
+        app.transcriber.unload.assert_called_once()
+
+    def test_kept_while_in_use(self):
+        app = self._app(DictationApp.MODEL_IDLE_SECONDS - 30)
+        app._release_idle_models()
+        app.models_used_at = 0
+        app.is_recording = True
+        app._release_idle_models()
+        app.is_recording = False
+        app.pending = 1
+        app._release_idle_models()
+        app.transcriber.unload.assert_not_called()
+
+    def test_reloaded_as_soon_as_the_next_recording_starts(self):
+        app = self._app(DictationApp.MODEL_IDLE_SECONDS + 1)
+        app._release_idle_models()
+        with patch.object(app, "_load_model") as load:
+            with app.lock:
+                app._start_recording()
+            deadline = time.monotonic() + 2
+            while not load.called and time.monotonic() < deadline:
+                time.sleep(0.01)
+        load.assert_called_once()
+        assert app.models_released is False
+
+    def test_dictating_restarts_the_idle_time(self):
+        app = self._app(DictationApp.MODEL_IDLE_SECONDS + 1)
+        app.processors = []
+        app.transcriber.transcribe.return_value = "hello"
+        app._spawn_processing(np.zeros(16000, dtype=np.float32))
+        app.wait_for_processing()
+        app.running = False
+        app._release_idle_models()
+        app.transcriber.unload.assert_not_called()
+
+    def test_saving_settings_while_released_does_not_load_models(self):
+        with patch("whisper_dictation.transcriber.WhisperModel") as model_cls:
+            app = make_app()
+            from whisper_dictation.transcriber import Transcriber
+
+            app.transcriber = Transcriber("base")
+            app.model_status = "ready"
+            app.models_used_at = time.monotonic() - DictationApp.MODEL_IDLE_SECONDS - 1
+            app._release_idle_models()
+            assert app.transcriber.model is None
+            app.apply_config(DictationConfig(dictionary={"foo": "Bar"}))
+            assert model_cls.call_count == 1
+            assert app.models_released is True
+
+    def test_transcriber_reloads_by_itself(self, tmp_path):
+        from whisper_dictation.transcriber import Transcriber
+
+        with patch("whisper_dictation.transcriber.WhisperModel") as model_cls:
+            model_cls.return_value.transcribe.return_value = ([], None)
+            transcriber = Transcriber("base")
+            transcriber.unload()
+            assert not transcriber.loaded
+            transcriber.transcribe(tmp_path / "a.wav")
+            assert model_cls.call_count == 2
+
+    def test_unload_does_not_wait_for_a_load_in_progress(self):
+        from whisper_dictation.transcriber import Transcriber
+
+        transcriber = Transcriber("base", load=False)
+        with transcriber._load_lock:
+            transcriber.unload()

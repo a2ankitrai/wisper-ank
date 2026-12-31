@@ -58,6 +58,16 @@ class Transcriber:
             self.model = WhisperModel(self.model_size, device="cpu", compute_type="int8")
             print("✅ Model loaded!")
 
+    def unload(self) -> None:
+        """Free the model's memory; it loads again on the next use."""
+        if not self._load_lock.acquire(blocking=False):
+            return  # being loaded, so about to be used
+        try:
+            self.model = None
+            self.on_gpu = False
+        finally:
+            self._load_lock.release()
+
     @property
     def loaded(self) -> bool:
         return self.model is not None

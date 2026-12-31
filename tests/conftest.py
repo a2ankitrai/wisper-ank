@@ -47,3 +47,12 @@ def isolated_user_files(tmp_path, monkeypatch):
 
     monkeypatch.setattr(config, "DEFAULT_DICTIONARY_PATH", tmp_path / "dictionary.txt")
     monkeypatch.setattr(config, "DEFAULT_SNIPPETS_PATH", tmp_path / "snippets.txt")
+
+
+@pytest.fixture(autouse=True)
+def no_real_grammar_model():
+    """Never convert, download or start the real grammar model."""
+    with patch(
+        "whisper_dictation.grammar_worker.start", side_effect=RuntimeError("not in tests")
+    ):
+        yield
