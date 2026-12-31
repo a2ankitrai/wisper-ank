@@ -27,7 +27,7 @@ class LiveTranscriber:
     #: A silence this long is a pause between phrases, not a gap between words.
     MIN_PAUSE = 0.7
 
-    #: A last part shorter than this is done together with the part before it:
+    #: A last part with less speech is done together with the part before it:
     #: with only a word or two to go on, Whisper may make something up.
     MIN_LAST_PART = 5.0
 
@@ -115,6 +115,19 @@ class LiveTranscriber:
 
         return bool(get_speech_timestamps(audio, min_silence_duration_ms=500))
 
+    def _too_little_speech(self, audio: np.ndarray) -> bool:
+        """Whether a last part has some speech, but too little to do on its own.
+
+        Counts only speech: one word after a long pause is still one word.
+        """
+        from faster_whisper.vad import get_speech_timestamps
+
+        minimum = self.MIN_LAST_PART * self.SAMPLE_RATE
+        if len(audio) < minimum:
+            return True
+        speech = get_speech_timestamps(audio, min_silence_duration_ms=500)
+        return 0 < sum(s["end"] - s["start"] for s in speech) < minimum
+
     def cancel(self) -> None:
         """Stop looking for parts to transcribe."""
         self._stop.set()
@@ -125,10 +138,10 @@ class LiveTranscriber:
         self._thread.join(self.FINISH_TIMEOUT)
         if self._thread.is_alive() or self.failed or not self.texts:
             return None
-        if len(audio) - self.done < self.MIN_LAST_PART * self.SAMPLE_RATE:
-            self.done = self.starts.pop()
-            self.texts.pop()
         try:
+            if self._too_little_speech(audio[self.done:]):
+                self.done = self.starts.pop()
+                self.texts.pop()
             rest = audio[self.done:]
             last = self.transcriber.transcribe(rest)
             if not last and self._has_speech(rest):

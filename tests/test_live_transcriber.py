@@ -121,6 +121,13 @@ class TestParts:
         assert np.array_equal(np.concatenate([first, last]), audio)
         assert text == "part1 part3"
 
+    def test_one_word_after_a_long_pause_is_not_done_alone(self):
+        audio = recording(59, pauses=[(24, 25), (49, 58)])
+        live, transcriber = run(audio)
+        assert len(live.texts) == 2
+        assert live.finish(audio) == "part1 part3"
+        assert np.array_equal(np.concatenate([transcriber.parts[0], transcriber.parts[2]]), audio)
+
     def test_only_new_audio_is_searched(self):
         """Without a pause, searching everything each second gets ever slower."""
         with patch("faster_whisper.vad.get_speech_timestamps", return_value=[]) as search:
