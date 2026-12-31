@@ -27,6 +27,7 @@ from .keyboard import (
     secure_input_enabled,
     secure_input_holder,
 )
+from .live_transcriber import LiveTranscriber
 from .text_processors import (
     FillerRemover,
     SnippetExpander,
@@ -179,6 +180,8 @@ class DictationApp:
         # interleave their characters.
         self.audio_queue: queue.Queue = queue.Queue()
         self.processor: threading.Thread | None = None
+        # Works on the current recording while the user is still speaking.
+        self.live: LiveTranscriber | None = None
         self.pending = 0  # recordings queued or being transcribed
 
         self.models_used_at = time.monotonic()
@@ -348,13 +351,17 @@ class DictationApp:
                 if command == "start":
                     self.audio_feedback.play_start()
                     self.recorder.start()
+                    self.live = LiveTranscriber(self.transcriber, self.recorder.audio_chunks)
                 elif command in ("stop", "stop_forgotten"):
                     self.audio_feedback.play_stop()
                     # Grab the audio here (bounded), but transcribe on a
                     # separate thread: transcription can take seconds and must
                     # never delay the next recording.
+                    live, self.live = self.live, None
+                    if live is not None:
+                        live.cancel()  # even if this recording is never processed
                     audio = self.recorder.stop()
-                    self._spawn_processing(audio, type_result=command == "stop")
+                    self._spawn_processing(audio, type_result=command == "stop", live=live)
                 elif command == "check_microphone":
                     self.recorder.reopen_if_silent()
                 elif command == "replay":
@@ -362,6 +369,9 @@ class DictationApp:
             except Exception as e:
                 print(f"❌ Recording error: {e}", file=sys.stderr)
                 self._show_notice(f"Microphone error: {e}")
+                if self.live is not None:
+                    self.live.cancel()
+                    self.live = None
                 with self.lock:
                     self.is_recording = False
             finally:
@@ -388,7 +398,7 @@ class DictationApp:
         except Exception as e:  # e.g. stderr isn't a real file
             print(f"⚠️  No details available: {e}", file=sys.stderr)
 
-    def _spawn_processing(self, audio, type_result: bool = True):
+    def _spawn_processing(self, audio, type_result: bool = True, live=None):
         """Queue a finished recording for the (single) processing thread."""
         with self.lock:
             self.pending += 1
@@ -397,18 +407,18 @@ class DictationApp:
                     target=self._processing_loop, daemon=True
                 )
                 self.processor.start()
-        self.audio_queue.put((audio, type_result))
+        self.audio_queue.put((audio, type_result) if live is None else (audio, type_result, live))
 
     def _processing_loop(self):
         """Transcribe and type recordings one at a time, in recording order."""
         while self.running:
             try:
-                audio, type_result = self.audio_queue.get(timeout=0.2)
+                recording = self.audio_queue.get(timeout=0.2)
             except queue.Empty:
                 continue
             try:
                 with _full_speed("Transcribing dictation"):
-                    self._process_recording(audio, type_result)
+                    self._process_recording(*recording)
             except Exception as e:
                 print(f"❌ Error: {e}", file=sys.stderr)
             finally:
@@ -725,7 +735,25 @@ class DictationApp:
         }
         return mapping.get(key)
 
-    def _process_recording(self, audio=None, type_result: bool = True):
+    def _transcribe(self, audio, live: LiveTranscriber | None) -> str:
+        """Text of a recording, using the parts that are already done if any."""
+        if live is not None:
+            text = live.finish(audio)
+            if text is not None:
+                print(f"⚡ {len(live.texts)} part(s) were already transcribed while recording")
+                return text
+
+        with tempfile.NamedTemporaryFile(
+            prefix=RECORDING_PREFIX, suffix=".wav", delete=False
+        ) as f:
+            temp_path = Path(f.name)
+        try:
+            self.recorder.save_wav(audio, temp_path)
+            return self.transcriber.transcribe(temp_path)
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+    def _process_recording(self, audio=None, type_result: bool = True, live=None):
         """Process recorded audio: transcribe and apply processing pipeline.
 
         With type_result=False the text is only kept for the replay hotkey.
@@ -742,15 +770,8 @@ class DictationApp:
             print("🎯 Ready...")
             return
 
-        # Save to temp file
-        with tempfile.NamedTemporaryFile(
-            prefix=RECORDING_PREFIX, suffix=".wav", delete=False
-        ) as f:
-            temp_path = Path(f.name)
-
         try:
-            self.recorder.save_wav(audio, temp_path)
-            text = self.transcriber.transcribe(temp_path)
+            text = self._transcribe(audio, live)
             if self.model_status != "ready":  # a failed first load recovered
                 self.model_status = "ready"
                 self.problem = None
@@ -795,8 +816,6 @@ class DictationApp:
         except Exception as e:
             print(f"❌ Error: {e}", file=sys.stderr)
             self._show_notice(f"Transcription failed: {e}")
-        finally:
-            temp_path.unlink(missing_ok=True)
 
         print("🎯 Ready...")
 

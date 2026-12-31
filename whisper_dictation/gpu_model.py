@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import platform
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -54,6 +55,8 @@ class GpuWhisperModel:
         import numpy as np
         from pywhispercpp.model import Model
 
+        # whisper.cpp crashes if two threads use one model at the same time.
+        self._lock = threading.Lock()
         self._model = Model(
             _model_file(model_size),
             redirect_whispercpp_logs_to=None,
@@ -65,19 +68,23 @@ class GpuWhisperModel:
 
     def transcribe(
         self,
-        audio_path: str,
+        audio,
         language: str | None = None,
         task: str = "transcribe",
         vad_parameters: dict | None = None,
         hotwords: list[str] | None = None,
         **_ignored,
     ):
-        """Return (segments, None), like faster-whisper."""
+        """Return (segments, None), like faster-whisper.
+
+        `audio` is a file, or 16 kHz samples.
+        """
         import numpy as np
         from faster_whisper.audio import decode_audio
         from faster_whisper.vad import collect_chunks, get_speech_timestamps
 
-        audio = decode_audio(str(Path(audio_path)), sampling_rate=16000)
+        if not isinstance(audio, np.ndarray):
+            audio = decode_audio(str(Path(audio)), sampling_rate=16000)
         # Whisper makes up text for silence, so only give it the speech.
         speech = get_speech_timestamps(audio, **(vad_parameters or {}))
         if not speech:
@@ -92,12 +99,13 @@ class GpuWhisperModel:
         prompt = f"Hello. This is about {', '.join(hotwords)}." if hotwords else ""
 
         # These stay set between calls, so always pass every one of them.
-        segments = self._model.transcribe(
-            np.ascontiguousarray(audio, dtype=np.float32),
-            language=language or "auto",
-            translate=task == "translate",
-            initial_prompt=prompt,
-            carry_initial_prompt=bool(prompt),
-            suppress_nst=True,  # no "[silence]" or "(music)"
-        )
+        with self._lock:
+            segments = self._model.transcribe(
+                np.ascontiguousarray(audio, dtype=np.float32),
+                language=language or "auto",
+                translate=task == "translate",
+                initial_prompt=prompt,
+                carry_initial_prompt=bool(prompt),
+                suppress_nst=True,  # no "[silence]" or "(music)"
+            )
         return [SimpleNamespace(text=s.text) for s in segments], None

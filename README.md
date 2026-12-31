@@ -158,14 +158,18 @@ doesn't land in the wrong window. Press `⌃⌥V` in the right place to type it 
 
 ### Long dictations
 
-WisperAnk transcribes after you stop, so the longer you speak, the longer you wait. Measured
-on an M4 Pro with the `small` model and Gramformer:
+Measured on an M4 Pro with the `small` model and Gramformer:
 
 | You speak for | Transcribe | Grammar | Type it out | Total wait |
 |---|---|---|---|---|
 | 1 minute | 2 s | 2 s | 1 s | about 5 s |
 | 3 minutes | 6 s | 7 s | 2 s | about 15 s |
 | 10 minutes (estimated) | 30 s | 25 s | 5 s | about 1 min |
+
+**Add a word to your dictionary to make long dictations faster.** With at least one dictionary
+or hint word, on Apple Silicon and in English, WisperAnk transcribes at your pauses while you
+are still speaking. Only the last 20–30 seconds are left when you stop, so the *Transcribe*
+column stays at about 1–2 s however long you speak.
 
 Nothing is typed until you stop, so you can switch between apps while you speak. Go to the
 app you want the text in before you stop. Grammar correction runs on the CPU, so it takes
@@ -428,9 +432,12 @@ rm -rf ~/.cache/huggingface/hub/models--Systran--faster-whisper-*
    microphone dot. If the microphone delivers only silence, it is reopened while you
    speak.
 3. **Transcription.** `whisper.cpp` turns the audio into text on the Mac's GPU. If the
-   GPU can't be used, `faster-whisper` does it on the CPU (`WISPERANK_CPU=1` forces this). The
-   model loads in the background at startup; the first run downloads it. After 10 minutes
-   without dictating it is freed, and loaded again when the next recording starts.
+   GPU can't be used, `faster-whisper` does it on the CPU (`WISPERANK_CPU=1` forces this).
+   Long recordings are transcribed in parts, cut at pauses, while you are still speaking
+   (GPU, English, with at least one dictionary or hint word). If a part fails, the whole
+   recording is transcribed again. The model loads in the background at startup; the first
+   run downloads it. After 10 minutes without dictating it is freed, and loaded again when
+   the next recording starts.
 4. **Clean-up.** The text passes through processors, in order: personal dictionary,
    filler removal, snippets, grammar (optional) and translation (optional).
    Gramformer corrects one sentence at a time, because its model can only write a
@@ -473,6 +480,7 @@ whisper_dictation/
 ├── audio_feedback.py      start and stop sounds
 ├── transcriber.py         loads the speech model and transcribes
 ├── gpu_model.py           whisper.cpp on the GPU
+├── live_transcriber.py    transcribes long recordings while you speak
 ├── text_processors.py     dictionary, filler removal, snippets
 ├── grammar_corrector.py   LanguageTool / Gramformer
 ├── grammar_worker.py      runs the compressed Gramformer model in a helper process

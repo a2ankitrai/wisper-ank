@@ -6,6 +6,7 @@ import sys
 import threading
 from pathlib import Path
 
+import numpy as np
 from faster_whisper import WhisperModel
 
 from . import gpu_model
@@ -72,8 +73,24 @@ class Transcriber:
     def loaded(self) -> bool:
         return self.model is not None
 
-    def transcribe(self, audio_path: Path) -> str:
-        """Transcribe audio file to text."""
+    @property
+    def supports_live(self) -> bool:
+        """Whether a recording can be transcribed in parts (see LiveTranscriber).
+
+        Only where this was measured to be as accurate as doing it in one go.
+        Without hotwords it made about 10% more mistakes: they are part of
+        Whisper's prompt, which keeps the style of all parts the same.
+        """
+        return (
+            self.loaded
+            and self.on_gpu
+            and self.language == "en"
+            and not self.translate
+            and bool(self.hotwords)
+        )
+
+    def transcribe(self, audio: Path | np.ndarray) -> str:
+        """Transcribe an audio file, or 16 kHz samples, to text."""
         self.load()
         # faster-whisper takes the hotwords as one string.
         hotwords = self.hotwords or None
@@ -87,7 +104,7 @@ class Transcriber:
         lang = None if self.multilingual else self.language
 
         segments, info = self.model.transcribe(
-            str(audio_path),
+            audio if isinstance(audio, np.ndarray) else str(audio),
             language=lang,
             task=task,
             vad_filter=True,
