@@ -22,6 +22,10 @@ from pathlib import Path
 MODEL_REPO = "prithivida/grammar_error_correcter_v1"
 MODEL_DIR = Path.home() / ".whisper_dictation" / "models" / "gramformer-int8"
 
+#: The model never writes more than about 64 tokens (some 45 words) and silently
+#: leaves out the rest, so a longer sentence would lose its end.
+MAX_TOKENS = 60
+
 
 def ensure_model() -> Path:
     """Path of the converted model, converting (and downloading) it the first time."""
@@ -75,6 +79,7 @@ class GrammarWorker:
         self.process = subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             text=True, encoding="utf-8", env=env,
+            cwd=Path(__file__).parent.parent,  # where -m finds our package
         )
         try:
             self._read()  # "ready", once the model is loaded
@@ -116,18 +121,26 @@ def main(model_dir: str) -> None:
     from tokenizers import Tokenizer
 
     tokenizer = Tokenizer.from_file(str(Path(model_dir) / "tokenizer.json"))
+    tokenizer.no_truncation()  # its file says to drop everything after 64 tokens
     translator = ctranslate2.Translator(model_dir, device="cpu", compute_type="int8", intra_threads=4)
     print(json.dumps("ready"), flush=True)
     # Ends when the app closes the pipe, which also happens if it is killed.
     for line in sys.stdin:
+        sentences = json.loads(line)
+        tokens = [tokenizer.encode("gec: " + s).tokens for s in sentences]
+        todo = [i for i, t in enumerate(tokens) if len(t) <= MAX_TOKENS]
         results = translator.translate_batch(
-            [tokenizer.encode("gec: " + s).tokens for s in json.loads(line)],
+            [tokens[i] for i in todo],
             beam_size=1,
             max_batch_size=16,
             max_decoding_length=256,
         )
-        ids = [[tokenizer.token_to_id(t) for t in r.hypotheses[0]] for r in results]
-        print(json.dumps([tokenizer.decode(i).strip() for i in ids]), flush=True)
+        for i, result in zip(todo, results):
+            output = result.hypotheses[0]
+            if len(output) <= MAX_TOKENS:
+                ids = [tokenizer.token_to_id(t) for t in output]
+                sentences[i] = tokenizer.decode(ids).strip()
+        print(json.dumps(sentences), flush=True)  # too long ones as they were
 
 
 if __name__ == "__main__":

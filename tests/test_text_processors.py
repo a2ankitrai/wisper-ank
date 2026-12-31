@@ -300,6 +300,8 @@ class TestGramformerCorrector:
 
         model = MagicMock()
         model.correction_tokenizer.decode.return_value = "He went home."
+        model.correction_tokenizer.encode.return_value.shape = (1, 8)
+        model.correction_model.generate.return_value = [[0] * 6]
         corrector = GramformerCorrector()
         corrector._model = model
 
@@ -311,6 +313,14 @@ class TestGramformerCorrector:
         assert kwargs["num_beams"] == 1
         assert kwargs["do_sample"] is False
         model.correct.assert_not_called()
+
+        # Too long to read or to write: the model would drop the end.
+        with patch.dict(sys.modules, {"torch": MagicMock()}):
+            model.correction_model.generate.return_value = [[0] * 64]
+            assert corrector.correct("He go home.") == "He go home."
+            model.correction_model.generate.return_value = [[0] * 6]
+            model.correction_tokenizer.encode.return_value.shape = (1, 70)
+            assert corrector.correct("He go home.") == "He go home."
 
     def test_warm_up_loads_the_model(self):
         from unittest.mock import patch

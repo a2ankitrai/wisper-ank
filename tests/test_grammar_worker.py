@@ -92,7 +92,52 @@ class TestGramformerUsesTheWorker:
             "torch": MagicMock(), "transformers": MagicMock(), "gramformer": gramformer,
         }):
             self.corrector.warm_up()
-        assert self.corrector._model is gramformer.Gramformer.return_value
+            assert self.corrector._model is gramformer.Gramformer.return_value
+            self.corrector.unload()  # idle: don't spend time on failing again
+            self.corrector.warm_up()
+        assert self.start.call_count == 1
+
+    def test_unavailable_is_remembered(self):
+        self.corrector._model = "unavailable"
+        self.corrector.unload()
+        assert self.corrector._model == "unavailable"
+
+
+def test_starts_from_any_folder(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    worker = GrammarWorker([
+        sys.executable, "-c",
+        "import json, whisper_dictation.grammar_worker; print(json.dumps('ready'))",
+    ])
+    worker.close()
+
+
+def test_long_sentences_are_not_cut_off(tmp_path, capsys, monkeypatch):
+    """The model stops after 64 tokens, and so does its tokenizer file."""
+    import io
+    import json
+
+    import ctranslate2
+    from tokenizers import Tokenizer, models, pre_tokenizers
+
+    words = ["gec:", *(f"w{i}" for i in range(100))]
+    tokenizer = Tokenizer(models.WordLevel({w: i for i, w in enumerate(words)}, unk_token="gec:"))
+    tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer.enable_truncation(64)
+    tokenizer.save(str(tmp_path / "tokenizer.json"))
+
+    def correct(batch, **_):  # "w2" makes it write too much, else it drops one word
+        return [
+            MagicMock(hypotheses=[["w1"] * 63 if "w2" in tokens else tokens[2:]])
+            for tokens in batch
+        ]
+
+    long = " ".join(words[1:])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps([long, "w5 w6 w7", "w2"]) + "\n"))
+    with patch.object(ctranslate2, "Translator") as translator:
+        translator.return_value.translate_batch.side_effect = correct
+        grammar_worker.main(str(tmp_path))
+    assert json.loads(capsys.readouterr().out.splitlines()[-1]) == [long, "w6 w7", "w2"]
 
 
 class TestConversion:

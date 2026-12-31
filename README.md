@@ -441,7 +441,8 @@ rm -rf ~/.cache/huggingface/hub/models--Systran--faster-whisper-*
 4. **Clean-up.** The text passes through processors, in order: personal dictionary,
    filler removal, snippets, grammar (optional) and translation (optional).
    Gramformer corrects one sentence at a time, because its model can only write a
-   short piece of text in one go. The model runs compressed (8-bit) in a small helper
+   short piece of text in one go. Sentences of over about 45 words are left as spoken. The
+   model runs compressed (8-bit) in a small helper
    process, which stops when WisperAnk is idle so that macOS gets all its memory back.
 5. **Typing.** The result is typed into the focused app with macOS keyboard events
    (`CGEvent`), 20 characters at a time. Typing stops if you switch to another app partway through.
